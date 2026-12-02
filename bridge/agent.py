@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -329,12 +330,44 @@ def _resolve_openrouter_credentials(ssh_host: str) -> tuple[str, str]:
     return _OPENROUTER_KEY_CACHE, _OPENROUTER_MODEL_CACHE
 
 
+_BOT_OPS_RE = re.compile(r"<bot-ops>([\s\S]*?)(?:</bot-ops>|$)", re.IGNORECASE)
+
+
+def _strip_bot_ops(text: str) -> str:
+    """Bot-ops are app instructions, not something to show in the activity log."""
+    return re.sub(r"</?bot-ops>", "", _BOT_OPS_RE.sub("", text or ""), flags=re.IGNORECASE).strip()
+
+
+def _collect_bot_ops(text: str, into: list[str]) -> None:
+    for block in _BOT_OPS_RE.findall(text or ""):
+        block = block.strip()
+        if block and block not in into:
+            into.append(block)
+
+
+def _with_bot_ops(reply: str, ops: list[str]) -> str:
+    """Make sure every bot-op the model emitted during the run reaches the app.
+
+    Models often write ops in an intermediate message and then call
+    finish_task with a reply that omits them; the app only sees the reply.
+    """
+    if not ops:
+        return reply
+    present: list[str] = []
+    _collect_bot_ops(reply, present)
+    missing = [op for op in ops if op not in present]
+    if not missing:
+        return reply
+    return (reply or "").rstrip() + "\n" + "".join(f"<bot-ops>{op}</bot-ops>" for op in missing)
+
+
 def _log_activity(activity: list[dict[str, Any]], step: int, kind: str, title: str, detail: str) -> None:
+    clean = _strip_bot_ops(detail or "")
     activity.append({
         "step": step,
         "kind": kind,
         "title": title,
-        "detail": sanitize_sensitive_data(detail[:2000] if detail else ""),
+        "detail": sanitize_sensitive_data(clean[:2000]),
     })
 
 
@@ -342,6 +375,7 @@ def run_orchestrated_task(
     goal: str,
     persona: str = "",
     bot_id: str = "default",
+    history: list[dict[str, str]] | None = None,
     agent_base: str = "http://127.0.0.1:8765",
     ssh_host: str = "webeye-vps",
     agent_headers: dict[str, str] | None = None,
@@ -369,12 +403,18 @@ def run_orchestrated_task(
     if persona:
         system_prompt += f"\n\nBot Persona & Focus:\n{persona.strip()[:2000]}"
 
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": goal},
-    ]
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    for turn in (history or [])[-24:]:
+        role = turn.get("role")
+        text = _strip_bot_ops(str(turn.get("text", "")))
+        if role in ("user", "assistant") and text:
+            # History is user-visible chat, but scrub it anyway before it
+            # goes to the model provider.
+            messages.append({"role": role, "content": sanitize_sensitive_data(text[:4000])})
+    messages.append({"role": "user", "content": goal})
 
     activity: list[dict[str, Any]] = []
+    bot_ops: list[str] = []
     last_url: str | None = None
     last_screenshot: str | None = None
 
@@ -397,6 +437,7 @@ def run_orchestrated_task(
             }
 
         choice = response.choices[0].message
+        _collect_bot_ops(choice.content or "", bot_ops)
         if choice.content and choice.tool_calls:
             _log_activity(activity, step, "thought", "thinking", choice.content.strip())
 
@@ -405,7 +446,7 @@ def run_orchestrated_task(
             _log_activity(activity, step, "reply", "message", reply_text)
             return {
                 "status": "completed",
-                "reply": reply_text,
+                "reply": _with_bot_ops(reply_text, bot_ops),
                 "activity": activity,
                 "url": last_url,
                 "screenshot_base64": last_screenshot,
@@ -439,10 +480,11 @@ def run_orchestrated_task(
                 success = bool(args.get("success", True))
                 summary = args.get("summary", "")
                 reply = args.get("reply", "") or summary
+                _collect_bot_ops(summary, bot_ops)
                 _log_activity(activity, step, "note", "done" if success else "stopped", summary)
                 return {
                     "status": "completed" if success else "failed",
-                    "reply": reply,
+                    "reply": _with_bot_ops(reply, bot_ops),
                     "activity": activity,
                     "url": last_url,
                     "screenshot_base64": last_screenshot,
@@ -455,7 +497,7 @@ def run_orchestrated_task(
                 _log_activity(activity, step, "wait", "needs you", reason or question)
                 return {
                     "status": "needs_user",
-                    "reply": question,
+                    "reply": _with_bot_ops(question, bot_ops),
                     "question": question,
                     "activity": activity,
                     "url": last_url,

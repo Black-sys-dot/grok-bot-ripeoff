@@ -18,7 +18,7 @@ import {
 import { AmbientScene } from "./AmbientScene";
 import { COLORS, LOOKS, Character, lookIndex } from "./characters";
 import { LiveDesktop } from "./LiveDesktop";
-import { EGG_ID, applyEggOps, dropStressBots, eggDefaults, eggPersona, ensureEgg, isEgg, parseBotOps } from "./egg";
+import { EGG_ID, applyEggOps, dropStressBots, eggDefaults, eggPersona, ensureEgg, isEgg, parseBotOps, stripBotOps } from "./egg";
 import { Theme, applyTheme, currentTheme } from "./theme";
 
 type Message = {
@@ -146,7 +146,7 @@ function preview(bot: Bot) {
   const last = [...bot.messages].reverse().find((message) => message.text.trim());
   if (!last) return "No messages yet";
   const who = last.role === "user" ? "You: " : "";
-  return `${who}${last.text}`.replace(/\s+/g, " ").slice(0, 72);
+  return `${who}${stripBotOps(last.text)}`.replace(/\s+/g, " ").slice(0, 72);
 }
 
 export default function App() {
@@ -454,10 +454,15 @@ export default function App() {
 
     try {
       const persona = isEgg(bot.id) ? eggPersona(botsRef.current) : bot.prompt;
-      const result: AgentTaskResult = await sendChat(text, {
-        id: bot.id,
-        prompt: persona,
-      });
+      // Recent turns so follow-ups ("continue", "delete it") have context.
+      const history = bot.messages
+        .filter((m) => (m.role === "user" || m.role === "assistant") && m.text.trim())
+        .slice(-16)
+        .map((m) => ({
+          role: m.role as "user" | "assistant",
+          text: stripBotOps(m.text).slice(0, 3000),
+        }));
+      const result: AgentTaskResult = await sendChat(text, { id: bot.id, prompt: persona }, history);
       const shot = result.screenshot_base64
         ? `data:image/png;base64,${result.screenshot_base64}`
         : undefined;
@@ -467,17 +472,26 @@ export default function App() {
       }
       if (result.url) setLastUrl(result.url);
       if ((result.activity?.length ?? 0) > 0 && !shot) setPane("activity");
-      const parsed = isEgg(bot.id) ? parseBotOps(result.reply || "") : { clean: result.reply || "Done.", ops: [] };
+      const parsed = isEgg(bot.id)
+        ? parseBotOps(result.reply || "")
+        : { clean: stripBotOps(result.reply || "") || "Done.", ops: [] };
       const applied = parsed.ops.length
         ? applyEggOps(botsRef.current, parsed.ops, uid)
-        : { bots: botsRef.current, handoffs: [] };
+        : { bots: botsRef.current, handoffs: [], deleted: [] };
       // ask_user also returns needs_user, but with a question: that is a chat
       // reply, not a request to hand over the computer.
       const wantsComputer = result.status === "needs_user" && !result.question;
+      // Say plainly when an op named a bot that does not exist, instead of
+      // letting the reply claim it happened.
+      const known = new Set(botsRef.current.map((b) => b.name.trim().toLowerCase()));
+      const missing = parsed.ops
+        .filter((op) => op.op !== "create" && op.name && !known.has(op.name.trim().toLowerCase()))
+        .map((op) => op.name);
+      const note = missing.length ? `\n\n(No bot named ${[...new Set(missing)].join(", ")}, so nothing happened for it.)` : "";
       const reply: Message = {
         id: uid(),
         role: "assistant",
-        text: parsed.clean || "Done.",
+        text: (parsed.clean || "Done.") + note,
         at: Date.now(),
         activity: result.activity ?? [],
         failed: result.status === "failed",
@@ -489,6 +503,7 @@ export default function App() {
       );
       botsRef.current = nextBots;
       setBots(nextBots);
+      setActiveId((cur) => (nextBots.some((b) => b.id === cur) ? cur : botId));
       handoffsRef.current.push(...applied.handoffs);
       if (wantsComputer) takeOver();
     } catch (err) {
@@ -779,7 +794,7 @@ export default function App() {
                     <Character look={active.look} size="bubble" working={workingId === active.id} />
                   )}
                   <div className={`bubble ${message.role} ${message.failed ? "failed" : ""}`}>
-                    <div className="bubble-text">{message.text}</div>
+                    <div className="bubble-text">{stripBotOps(message.text)}</div>
                     <div className="bubble-time">{clock(message.at)}</div>
                     {message.handoff && !message.handoffSettled && (
                       <div className="handoff-card">
@@ -960,7 +975,7 @@ export default function App() {
                   </span>
                   <span className="log-step">step {entry.step}</span>
                 </div>
-                {entry.detail && <div className="log-detail">{entry.detail}</div>}
+                {entry.detail && <div className="log-detail">{stripBotOps(entry.detail)}</div>}
               </div>
             ))}
           </div>
