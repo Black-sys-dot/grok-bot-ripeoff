@@ -108,9 +108,15 @@ function createWindow() {
     retryCount = 0;
   });
 
-  mainWindow.loadURL(START_URL).catch((err) => {
-    console.error(`Could not reach the bridge at ${START_URL}: ${err.message}`);
-  });
+  // The UI is served by the local bridge. Drop the HTTP cache first so a
+  // rebuilt app never shows a stale bundle from a previous version.
+  mainWindow.webContents.session
+    .clearCache()
+    .catch(() => {})
+    .then(() => mainWindow?.loadURL(START_URL))
+    .catch((err) => {
+      console.error(`Could not reach the bridge at ${START_URL}: ${err.message}`);
+    });
 
   mainWindow.on("closed", () => {
     mainWindow = null;

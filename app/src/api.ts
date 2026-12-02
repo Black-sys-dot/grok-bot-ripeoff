@@ -88,14 +88,17 @@ export async function saveBots(payload: { bots: unknown[]; activeId: string }): 
   if (!r.ok) throw new Error(await r.text());
 }
 
+export type ChatTurn = { role: "user" | "assistant"; text: string };
+
 export async function sendChat(
   message: string,
   bot: { id: string; prompt: string },
+  history: ChatTurn[] = [],
 ): Promise<AgentTaskResult> {
   const r = await fetch("/api/chat", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ message, bot_id: bot.id, persona: bot.prompt }),
+    body: JSON.stringify({ message, bot_id: bot.id, persona: bot.prompt, history }),
   });
   if (!r.ok) {
     const detail = await r.text();

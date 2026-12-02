@@ -11,7 +11,7 @@ import subprocess
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncGenerator
+from typing import Any, AsyncGenerator, Literal
 
 import httpx
 from fastapi import FastAPI, HTTPException
@@ -96,8 +96,14 @@ app.add_middleware(
 )
 
 
+class ChatTurn(BaseModel):
+    role: Literal["user", "assistant"]
+    text: str = Field(max_length=4000)
+
+
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=10000)
+    history: list[ChatTurn] = Field(default_factory=list, max_length=24)
     context: str | None = Field(default=None, max_length=10000)
     persona: str | None = Field(default=None, max_length=2000)
     bot_id: str | None = Field(default=None, max_length=40, pattern=r"^[a-zA-Z0-9_-]+$")
@@ -227,6 +233,7 @@ def chat(body: ChatRequest) -> dict[str, Any]:
             goal=body.message,
             persona=body.persona or "",
             bot_id=body.bot_id or "default",
+            history=[t.model_dump() for t in body.history],
             agent_base=AGENT_BASE,
             ssh_host=SSH_HOST,
             agent_headers=headers,
@@ -300,5 +307,20 @@ def root_decide(body: RootDecision) -> dict[str, Any]:
     return r.json()
 
 
+class _AppFiles(StaticFiles):
+    """Serve the UI so a rebuilt app is never shadowed by Electron's HTTP cache.
+
+    index.html must be revalidated every load; hashed assets never change.
+    """
+
+    async def get_response(self, path: str, scope):  # type: ignore[override]
+        response = await super().get_response(path, scope)
+        if path.startswith("assets/"):
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        else:
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 if APP_DIST.is_dir():
-    app.mount("/", StaticFiles(directory=str(APP_DIST), html=True), name="static")
+    app.mount("/", _AppFiles(directory=str(APP_DIST), html=True), name="static")
