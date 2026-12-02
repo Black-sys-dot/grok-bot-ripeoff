@@ -15,6 +15,7 @@ from agent.config import DOWNLOADS_DIR, HOME
 MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024
 MAX_READ_BYTES = 100_000
 SECRET_ENV = {"OPENROUTER_API_KEY", "GROK_AGENT_TOKEN"}
+COMPUTER_TOOL_NAMES = frozenset({"download_file", "list_files", "read_file", "run_command"})
 
 
 def inside_home(raw: str | None, default: Path | None = None) -> Path:

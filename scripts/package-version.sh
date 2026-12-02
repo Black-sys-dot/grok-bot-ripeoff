@@ -36,6 +36,14 @@ rsync -a --delete \
   --exclude 'dev-data' \
   --exclude 'user-data' \
   --exclude 'output' \
+  --exclude 'node_modules/.cache' \
+  --exclude '.env*' \
+  --exclude '*.pem' \
+  --exclude '*.key' \
+  --exclude '*.token' \
+  --exclude 'mcp_servers.json' \
+  --exclude 'notes' \
+  --exclude '.claude' \
   "$ROOT/" "$TARGET_DIR/"
 
 # 3. Ensure bridge Python virtualenv and dependencies

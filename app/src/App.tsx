@@ -471,6 +471,9 @@ export default function App() {
       const applied = parsed.ops.length
         ? applyEggOps(botsRef.current, parsed.ops, uid)
         : { bots: botsRef.current, handoffs: [] };
+      // ask_user also returns needs_user, but with a question: that is a chat
+      // reply, not a request to hand over the computer.
+      const wantsComputer = result.status === "needs_user" && !result.question;
       const reply: Message = {
         id: uid(),
         role: "assistant",
@@ -479,7 +482,7 @@ export default function App() {
         activity: result.activity ?? [],
         failed: result.status === "failed",
         root: result.root_approval,
-        handoff: result.status === "needs_user",
+        handoff: wantsComputer,
       };
       const nextBots = applied.bots.map((item) =>
         item.id === botId ? { ...item, messages: [...item.messages, reply], updatedAt: reply.at } : item,
@@ -487,7 +490,7 @@ export default function App() {
       botsRef.current = nextBots;
       setBots(nextBots);
       handoffsRef.current.push(...applied.handoffs);
-      if (result.status === "needs_user") takeOver();
+      if (wantsComputer) takeOver();
     } catch (err) {
       appendMessage(botId, {
         id: uid(),
@@ -771,7 +774,7 @@ export default function App() {
                 </div>
               )}
               {active.messages.map((message) => (
-                <div key={message.id} className={`bubble-row ${message.role}`}>\
+                <div key={message.id} className={`bubble-row ${message.role}`}>
                   {message.role === "assistant" && (
                     <Character look={active.look} size="bubble" working={workingId === active.id} />
                   )}
