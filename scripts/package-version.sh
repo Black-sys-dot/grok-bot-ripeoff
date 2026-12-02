@@ -26,7 +26,9 @@ mkdir -p "$USER_DATA_DIR/logs"
 echo "==> Building frontend assets..."
 (cd "$ROOT/app" && npm run build)
 
-# 2. Sync Application files into target version directory
+# 2. Sync Application files into target version directory.
+#    Secret patterns apply to project files only; bundled deps (venv,
+#    node_modules) are copied whole: certifi ships cacert.pem, for example.
 echo "==> Syncing files to $TARGET_DIR..."
 rsync -a --delete \
   --exclude '.git' \
@@ -37,6 +39,8 @@ rsync -a --delete \
   --exclude 'user-data' \
   --exclude 'output' \
   --exclude 'node_modules/.cache' \
+  --include '/bridge/.venv/***' \
+  --include '/app/node_modules/***' \
   --exclude '.env*' \
   --exclude '*.pem' \
   --exclude '*.key' \
