@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -17,7 +18,7 @@ from typing import Any
 
 import httpx
 
-from bridge.sanitize import sanitize_sensitive_data
+from bridge.sanitize import sanitize_args, sanitize_sensitive_data, sanitize_url
 
 logger = logging.getLogger("grok.mcp")
 
@@ -29,7 +30,10 @@ USER_DATA_DIR = Path(
 
 USER_CONFIG_FILE = USER_DATA_DIR / "mcp_servers.json"
 PROJECT_CONFIG_FILE = ROOT / "mcp_servers.json"
-EXTERNAL_GEMINI_CONFIG = Path.home() / ".gemini" / "config" / "mcp_config.json"
+
+
+class MCPConfigError(ValueError):
+    """The config file exists but can't be read."""
 
 
 def get_mcp_config_path() -> Path:
@@ -47,18 +51,11 @@ def load_mcp_config() -> dict[str, Any]:
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 return data
-        except Exception as exc:
-            logger.warning("Failed to parse %s: %exc", path, exc)
-
-    # Auto-import from existing gemini mcp config if first run
-    if EXTERNAL_GEMINI_CONFIG.is_file():
-        try:
-            gemini_data = json.loads(EXTERNAL_GEMINI_CONFIG.read_text(encoding="utf-8"))
-            if isinstance(gemini_data, dict) and "mcpServers" in gemini_data:
-                save_mcp_config(gemini_data)
-                return gemini_data
-        except Exception:
-            pass
+            raise ValueError("expected a JSON object")
+        except (OSError, ValueError) as exc:
+            # Keep the user's file: a typo must not let a later save wipe it.
+            logger.error("Failed to parse %s: %s", path, exc)
+            raise MCPConfigError(f"{path} is not valid: {exc}") from exc
 
     default_config: dict[str, Any] = {"mcpServers": {}}
     return default_config
@@ -67,9 +64,26 @@ def load_mcp_config() -> dict[str, Any]:
 def save_mcp_config(config: dict[str, Any]) -> None:
     USER_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp = USER_CONFIG_FILE.with_name(f"mcp_servers.tmp.{os.getpid()}")
+    tmp.touch(mode=0o600)  # holds tokens: never readable by others, even briefly
     tmp.write_text(json.dumps(config, indent=2), encoding="utf-8")
-    tmp.chmod(0o600)
     tmp.replace(USER_CONFIG_FILE)
+
+
+def _parse_response(r: httpx.Response, req_id: int) -> dict[str, Any]:
+    """Read a JSON-RPC reply sent as plain JSON or as a server-sent event stream."""
+    if "text/event-stream" not in r.headers.get("content-type", ""):
+        return r.json()
+    for event in re.split(r"\r?\n\r?\n", r.text):
+        data = "\n".join(
+            line[5:].removeprefix(" ") for line in event.splitlines() if line.startswith("data:")
+        )
+        try:
+            msg = json.loads(data)
+        except ValueError:
+            continue
+        if isinstance(msg, dict) and msg.get("id") == req_id and "method" not in msg:
+            return msg
+    raise RuntimeError("no reply in the event stream")
 
 
 class MCPServerSession:
@@ -81,6 +95,7 @@ class MCPServerSession:
         self.error: str = ""
         self._req_id = 0
         self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
         self._pending_requests: dict[int, dict[str, Any]] = {}
         self._stop_event = threading.Event()
         self._reader_thread: threading.Thread | None = None
@@ -110,7 +125,7 @@ class MCPServerSession:
                 cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,  # an unread pipe fills up and freezes the server
                 text=True,
                 bufsize=1,
                 env=env,
@@ -162,7 +177,20 @@ class MCPServerSession:
                 except Exception:
                     continue
 
+                if not isinstance(msg, dict):
+                    continue
                 req_id = msg.get("id")
+                if "method" in msg:
+                    # The server's own request or notification. Its ids are
+                    # separate from ours, so it must not match a pending call.
+                    if req_id is not None:
+                        answer = (
+                            {"result": {}}
+                            if msg["method"] == "ping"
+                            else {"error": {"code": -32601, "message": "Method not found"}}
+                        )
+                        self._write({"jsonrpc": "2.0", "id": req_id, **answer})
+                    continue
                 if req_id is not None:
                     with self._lock:
                         fut = self._pending_requests.get(req_id)
@@ -171,6 +199,13 @@ class MCPServerSession:
                         fut["event"].set()
             except Exception:
                 break
+
+    def _write(self, payload: dict[str, Any]) -> None:
+        if not self.proc or not self.proc.stdin:
+            raise RuntimeError(f"MCP server '{self.name}' is not running")
+        with self._write_lock:
+            self.proc.stdin.write(json.dumps(payload) + "\n")
+            self.proc.stdin.flush()
 
     def _send_request(self, method: str, params: dict[str, Any] | None = None, timeout: float = 12.0) -> dict[str, Any]:
         if not self.proc or not self.proc.stdin:
@@ -192,9 +227,7 @@ class MCPServerSession:
             self._pending_requests[req_id] = fut_obj
 
         try:
-            line = json.dumps(payload) + "\n"
-            self.proc.stdin.write(line)
-            self.proc.stdin.flush()
+            self._write(payload)
         except Exception as exc:
             with self._lock:
                 self._pending_requests.pop(req_id, None)
@@ -216,9 +249,7 @@ class MCPServerSession:
         if params is not None:
             payload["params"] = params
         try:
-            line = json.dumps(payload) + "\n"
-            self.proc.stdin.write(line)
-            self.proc.stdin.flush()
+            self._write(payload)
         except Exception:
             pass
 
@@ -361,16 +392,17 @@ class MCPHttpSession:
             )
 
             # 3. Fetch tools/list
+            tools_id = self._next_id()
             r_tools = self._client.post(
                 self.url,
-                json={"jsonrpc": "2.0", "id": self._next_id(), "method": "tools/list", "params": {}},
+                json={"jsonrpc": "2.0", "id": tools_id, "method": "tools/list", "params": {}},
                 headers=headers,
             )
             if not r_tools.is_success:
                 self.error = f"tools/list failed: HTTP {r_tools.status_code}"
                 return False
 
-            data = r_tools.json()
+            data = _parse_response(r_tools, tools_id)
             if "error" in data:
                 self.error = str(data["error"])
                 return False
@@ -400,9 +432,10 @@ class MCPHttpSession:
                 for k, v in self.config["headers"].items():
                     headers[str(k)] = str(v)
 
+            call_id = self._next_id()
             call_payload = {
                 "jsonrpc": "2.0",
-                "id": self._next_id(),
+                "id": call_id,
                 "method": "tools/call",
                 "params": {
                     "name": tool_name,
@@ -413,7 +446,7 @@ class MCPHttpSession:
             if not r.is_success:
                 return {"ok": False, "error": f"MCP HTTP error {r.status_code}"}
 
-            data = r.json()
+            data = _parse_response(r, call_id)
             if "error" in data:
                 return {"ok": False, "error": sanitize_sensitive_data(str(data["error"]))}
 
@@ -465,11 +498,15 @@ def _create_mcp_session(name: str, config: dict[str, Any]) -> MCPServerSession |
 class MCPRegistry:
     def __init__(self) -> None:
         self.sessions: dict[str, MCPServerSession | MCPHttpSession] = {}
+        self._routes: dict[str, tuple[str, str]] = {}
+        self._start_lock = threading.Lock()
         self._load()
 
     def _load(self) -> None:
-        config = load_mcp_config()
-        servers = config.get("mcpServers", {})
+        try:
+            servers = load_mcp_config().get("mcpServers", {})
+        except MCPConfigError:
+            return
         for name, s_cfg in servers.items():
             sess = _create_mcp_session(name, s_cfg)
             if sess:
@@ -478,26 +515,30 @@ class MCPRegistry:
     def refresh(self) -> None:
         """Reload configuration and start/restart sessions."""
         self.stop_all()
-        self.sessions.clear()
+        self.sessions = {}
         self._load()
-        for session in self.sessions.values():
+        for session in list(self.sessions.values()):
             session.start()
 
     def get_definitions(self, enabled_servers: list[str] | None = None) -> list[dict[str, Any]]:
         """Return OpenAI tool calling schemas for all active MCP tools."""
         definitions = []
-        for name, session in self.sessions.items():
+        for name, session in list(self.sessions.items()):
             if enabled_servers is not None and name not in enabled_servers:
                 continue
-            if not session.tools and not session.is_running() and not session.error:
-                # Lazy start if not started
-                session.start()
+            with self._start_lock:
+                if not session.tools and not session.is_running() and not session.error:
+                    # Lazy start if not started
+                    session.start()
 
             for t in session.tools:
                 t_name = t.get("name")
                 if not t_name:
                     continue
-                full_name = f"mcp__{name}__{t_name}"
+                # Model APIs reject the whole request over one name with other
+                # characters or more than 64 of them.
+                full_name = re.sub(r"[^a-zA-Z0-9_-]", "_", f"mcp__{name}__{t_name}")[:64]
+                self._routes[full_name] = (name, t_name)
                 definitions.append({
                     "type": "function",
                     "function": {
@@ -510,31 +551,26 @@ class MCPRegistry:
 
     def call_tool(self, full_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """Dispatch a mcp__<server>__<tool> call."""
-        if not full_name.startswith("mcp__"):
-            return {"ok": False, "detail": f"Invalid MCP tool name: {full_name}"}
-
-        parts = full_name.split("__", 2)
-        if len(parts) != 3:
-            return {"ok": False, "detail": f"Malformed MCP tool name: {full_name}"}
-
-        _, server_name, tool_name = parts
+        if full_name not in self._routes:
+            return {"ok": False, "error": f"Unknown MCP tool: {full_name}"}
+        server_name, tool_name = self._routes[full_name]
         session = self.sessions.get(server_name)
         if not session:
-            return {"ok": False, "detail": f"MCP server '{server_name}' not registered"}
+            return {"ok": False, "error": f"MCP server '{server_name}' not registered"}
 
         return session.call_tool(tool_name, arguments)
 
     def get_status(self) -> list[dict[str, Any]]:
         out = []
-        for name, session in self.sessions.items():
+        for name, session in list(self.sessions.items()):
             url = session.config.get("url")
             cmd = session.config.get("command")
             out.append({
                 "name": name,
                 "type": "http" if url else "stdio",
-                "url": url,
+                "url": sanitize_url(url),
                 "command": cmd,
-                "args": session.config.get("args", []),
+                "args": sanitize_args(session.config.get("args", [])),
                 "running": session.is_running(),
                 "tools_count": len(session.tools),
                 "tools": [
@@ -546,6 +582,9 @@ class MCPRegistry:
         return out
 
     def add_server(self, name: str, config: dict[str, Any]) -> None:
+        sess = _create_mcp_session(name, config)
+        if not sess:
+            raise ValueError("Server config must have either 'command' or 'url'")
         full_cfg = load_mcp_config()
         if "mcpServers" not in full_cfg:
             full_cfg["mcpServers"] = {}
@@ -554,9 +593,6 @@ class MCPRegistry:
 
         if name in self.sessions:
             self.sessions[name].stop()
-        sess = _create_mcp_session(name, config)
-        if not sess:
-            raise ValueError("Server config must have either 'command' or 'url'")
         sess.start()
         self.sessions[name] = sess
 
@@ -571,7 +607,7 @@ class MCPRegistry:
             session.stop()
 
     def stop_all(self) -> None:
-        for session in self.sessions.values():
+        for session in list(self.sessions.values()):
             session.stop()
 
 

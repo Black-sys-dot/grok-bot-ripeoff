@@ -16,7 +16,7 @@ fi
 
 # 2. Install launcher script to ~/.local/bin/grok-ripeoff
 echo "==> Installing launcher to $BIN_DIR/grok-ripeoff"
-cp -p "$ROOT/scripts/grok-ripeoff-launcher.sh" "$BIN_DIR/grok-ripeoff"
+sed "s|__REPO__|$ROOT|" "$ROOT/scripts/grok-ripeoff-launcher.sh" > "$BIN_DIR/grok-ripeoff"
 chmod +x "$BIN_DIR/grok-ripeoff"
 
 # 3. Install icons across all standard resolutions (including 48x48 and 1024x1024)

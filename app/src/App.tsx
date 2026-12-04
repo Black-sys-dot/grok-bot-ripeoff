@@ -1,131 +1,41 @@
 import { FormEvent, KeyboardEvent, MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ActivityEntry,
-  AgentTaskResult,
+  Bot,
   MCPServerInfo,
+  Message,
   PluginInfo,
-  RootApproval,
+  ServerState,
   addMCPServer,
+  api,
   decideRoot,
   deleteMCPServer,
-  fetchBots,
-  fetchStatus,
+  fetchMCPServers,
+  fetchPlugins,
+  fetchSettings,
   refreshMCPServers,
   reloadPlugins,
-  saveBots,
-  sendChat,
 } from "./api";
 import { AmbientScene } from "./AmbientScene";
-import { COLORS, LOOKS, Character, lookIndex } from "./characters";
+import { LOOKS, Character } from "./characters";
 import { LiveDesktop } from "./LiveDesktop";
-import { EGG_ID, applyEggOps, dropStressBots, eggDefaults, eggPersona, ensureEgg, isEgg, parseBotOps, stripBotOps } from "./egg";
+import { Schedules } from "./Schedules";
+import { Setup } from "./Setup";
 import { Theme, applyTheme, currentTheme } from "./theme";
 
-type Message = {
-  id: string;
-  role: "user" | "assistant";
-  text: string;
-  at: number;
-  activity?: ActivityEntry[];
-  failed?: boolean;
-  root?: RootApproval;
-  rootSettled?: boolean;
-  handoff?: boolean;
-  handoffSettled?: boolean;
+type BotMenu = { id: string; x: number; y: number };
+type Draft = { id?: string; name: string; prompt: string; look: number };
+
+const EGG_ID = "dr-egg";
+const isEgg = (id: string) => id === EGG_ID;
+const EMPTY: ServerState = {
+  rev: 0,
+  bots: [],
+  running: null,
+  queued: [],
+  schedules: [],
+  screen: { rev: 0, url: "" },
+  laptop_tools: 0,
 };
-
-type Bot = {
-  id: string;
-  name: string;
-  prompt: string;
-  color: string;
-  look: number;
-  pinned?: boolean;
-  messages: Message[];
-  updatedAt: number;
-};
-
-type BotMenu = {
-  id: string;
-  x: number;
-  y: number;
-};
-
-type Draft = {
-  id?: string;
-  name: string;
-  prompt: string;
-  look: number;
-};
-
-const STORE_KEY = "grok-ripeoff-bots-v1";
-const OLD_KEY = "grok-ripeoff-chat-v2";
-
-const OFFLINE_REPLY = "The cloud computer is unreachable, so that message did not go through.";
-
-const DEFAULT_PROMPT =
-  "You handle general web tasks on the shared computer. Open pages, fill forms, download files, and report what you find.";
-
-function uid() {
-  return `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
-}
-
-function loadOldMessages(): Message[] {
-  try {
-    const raw = localStorage.getItem(OLD_KEY);
-    const items = raw ? (JSON.parse(raw) as Message[]) : [];
-    return items.map((item) => ({
-      ...item,
-      at: item.at || Date.now(),
-      text:
-        item.role === "assistant" && item.text.includes("No agent token") ? OFFLINE_REPLY : item.text,
-    }));
-  } catch {
-    return [];
-  }
-}
-
-function normalizeBot(bot: Bot, index: number): Bot {
-  const look = lookIndex(bot.look, isEgg(bot.id) ? 4 : index);
-  return { ...bot, look, color: COLORS[look], pinned: Boolean(bot.pinned) || isEgg(bot.id) };
-}
-
-function eggBot(messages: Message[] = []): Bot {
-  return { ...eggDefaults(), messages, updatedAt: Date.now() };
-}
-
-function withEgg(bots: Bot[]): Bot[] {
-  return ensureEgg(bots, eggBot).map((bot, index) => normalizeBot(bot, index));
-}
-
-function loadStore(): { bots: Bot[]; activeId: string } {
-  try {
-    const raw = localStorage.getItem(STORE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as { bots: Bot[]; activeId: string };
-      if (Array.isArray(parsed.bots) && parsed.bots.length > 0) {
-        const bots = withEgg(dropStressBots(parsed.bots));
-        const activeId = bots.some((bot) => bot.id === parsed.activeId)
-          ? parsed.activeId
-          : bots[0].id;
-        return { bots, activeId };
-      }
-    }
-  } catch {
-    /* start fresh */
-  }
-  const browser: Bot = {
-    id: "default",
-    name: "Browser",
-    prompt: DEFAULT_PROMPT,
-    color: COLORS[0],
-    look: 0,
-    messages: loadOldMessages(),
-    updatedAt: Date.now(),
-  };
-  const bots = withEgg([browser]);
-  return { bots, activeId: EGG_ID };
-}
 
 function formatWhen(ts: number) {
   const date = new Date(ts);
@@ -146,23 +56,24 @@ function preview(bot: Bot) {
   const last = [...bot.messages].reverse().find((message) => message.text.trim());
   if (!last) return "No messages yet";
   const who = last.role === "user" ? "You: " : "";
-  return `${who}${stripBotOps(last.text)}`.replace(/\s+/g, " ").slice(0, 72);
+  return `${who}${last.text}`.replace(/\s+/g, " ").slice(0, 72);
 }
 
 export default function App() {
-  const stored = useRef(loadStore());
-  const [bots, setBots] = useState<Bot[]>(stored.current.bots);
-  const [activeId, setActiveId] = useState(stored.current.activeId);
+  const [server, setServer] = useState<ServerState>(EMPTY);
+  const [activeId, setActiveId] = useState(EGG_ID);
   const [query, setQuery] = useState("");
   const [draft, setDraft] = useState<Draft | null>(null);
   const [input, setInput] = useState("");
-  const [workingId, setWorkingId] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState("");
   const [online, setOnline] = useState<boolean | null>(null);
-  const [sshHost, setSshHost] = useState("webeye-vps");
-  const [linkNote, setLinkNote] = useState("Connecting to the cloud computer…");
+  const [sshHost, setSshHost] = useState("");
+  const [showSetup, setShowSetup] = useState(false);
+  const askedSetup = useRef(false);
+  const [linkNote, setLinkNote] = useState("Connecting to the server…");
   const [lastShot, setLastShot] = useState<string | undefined>();
-  const [lastUrl, setLastUrl] = useState<string | undefined>();
-  const [pane, setPane] = useState<"computer" | "activity">("computer");
+  const [pane, setPane] = useState<"computer" | "activity" | "schedules">("computer");
   const [controlling, setControlling] = useState(false);
   const [computerWide, setComputerWide] = useState(false);
   const [computerFull, setComputerFull] = useState(false);
@@ -179,81 +90,79 @@ export default function App() {
   const [newMcpArgs, setNewMcpArgs] = useState("");
   const [mcpFormError, setMcpFormError] = useState<string | null>(null);
 
-
   const bottomRef = useRef<HTMLDivElement>(null);
-  const botsRef = useRef(bots);
-  const workingRef = useRef<string | null>(null);
-  const hydratedRef = useRef(false);
-  const handoffsRef = useRef<{ id: string; text: string }[]>([]);
-  botsRef.current = bots;
+  const rev = useRef(0);
 
+  const { bots } = server;
   const active = bots.find((bot) => bot.id === activeId) ?? bots[0];
+  const isWorking = (id: string) => server.running?.bot_id === id;
+  const isBusy = (id: string) => isWorking(id) || server.queued.includes(id);
 
-
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const remote = await fetchBots();
-        if (cancelled) return;
-        let next = botsRef.current;
-        if (remote && remote.bots.length > 0) {
-          const remoteBots = withEgg(remote.bots as Bot[]);
-          const localById = Object.fromEntries(botsRef.current.map((bot) => [bot.id, bot]));
-          next = remoteBots.map((bot) => {
-            const local = localById[bot.id];
-            const messages = bot.messages?.length ? bot.messages : local?.messages || [];
-            return { ...bot, messages };
-          });
-          if (next.some((bot) => bot.id === remote.activeId)) setActiveId(remote.activeId);
-        }
-        hydratedRef.current = true;
-        setBots(withEgg(next));
-      } catch {
-        if (!cancelled) {
-          hydratedRef.current = true;
-          setBots(withEgg(botsRef.current));
-        }
+  const refresh = useCallback(async () => {
+    try {
+      const next = await api<ServerState>("GET", `state?rev=${rev.current}`);
+      setOnline(true);
+      setLinkNote("Connected");
+      if (next.bots) {
+        rev.current = next.rev;
+        setServer(next);
       }
-    })();
-    return () => {
-      cancelled = true;
-    };
+    } catch (err) {
+      setOnline(false);
+      setLinkNote(err instanceof Error ? err.message : "The server is unreachable.");
+      try {
+        const settings = await fetchSettings();
+        setSshHost(settings.computer);
+        if (!settings.computer && !askedSetup.current) {
+          askedSetup.current = true;
+          setShowSetup(true);
+        }
+      } catch {
+        /* the app itself is still starting */
+      }
+    }
   }, []);
 
   useEffect(() => {
-    localStorage.setItem(STORE_KEY, JSON.stringify({ bots, activeId }));
-    if (!hydratedRef.current) return;
-    void saveBots({ bots, activeId }).catch(() => undefined);
-  }, [bots, activeId]);
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function tick() {
+      await refresh();
+      if (!stopped) timer = setTimeout(tick, 1500);
+    }
+    void tick();
+    fetchSettings().then((s) => setSshHost(s.computer)).catch(() => undefined);
+    fetchPlugins().then(setPlugins).catch(() => undefined);
+    fetchMCPServers().then(setMcpServers).catch(() => undefined);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [refresh]);
+
+  useEffect(() => {
+    if (!server.screen.rev) return;
+    api<{ png: string }>("GET", "screen")
+      .then((s) => setLastShot(`data:image/png;base64,${s.png}`))
+      .catch(() => undefined);
+  }, [server.screen.rev]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [active?.messages, workingId, activeId]);
+  }, [active?.messages.length, activeId, server.running?.bot_id]);
 
-  const refreshStatus = useCallback(async () => {
+  /** Change something on the server, then show the result. */
+  async function act(method: string, path: string, body?: unknown): Promise<boolean> {
+    setError("");
     try {
-      const status = await fetchStatus();
-      setSshHost(status.ssh_host);
-      const up = status.remote.reachable && status.token_configured;
-      setOnline(up);
-      setLinkNote(
-        up
-          ? "Connected"
-          : status.tunnel?.error
-            ? `${status.ssh_host} is unreachable. It connects when that machine is back.`
-            : "Connecting to the cloud computer…",
-      );
-      if (status.plugins?.items) {
-        setPlugins(status.plugins.items);
-      }
-      if (status.mcp?.items) {
-        setMcpServers(status.mcp.items);
-      }
-    } catch {
-      setOnline(false);
+      await api(method, path, body);
+      await refresh();
+      return true;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "That did not work.");
+      return false;
     }
-  }, []);
+  }
 
   async function handleReloadPlugins() {
     setReloadingTools(true);
@@ -326,16 +235,10 @@ export default function App() {
     }
   }
 
-  useEffect(() => {
-    refreshStatus();
-    const timer = setInterval(refreshStatus, 3000);
-    return () => clearInterval(timer);
-  }, [refreshStatus]);
-
-  const activity = useMemo(
-    () => (active?.messages ?? []).flatMap((message) => message.activity ?? []),
-    [active],
-  );
+  const activity = useMemo(() => {
+    const done = (active?.messages ?? []).flatMap((message) => message.activity ?? []);
+    return server.running?.bot_id === active?.id ? [...done, ...(server.running?.activity ?? [])] : done;
+  }, [active, server.running]);
 
   const shown = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -349,7 +252,7 @@ export default function App() {
         );
       })
       .sort((a, b) => {
-        if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
         return b.updatedAt - a.updatedAt;
       });
   }, [bots, query]);
@@ -389,39 +292,12 @@ export default function App() {
     setComputerWide(false);
   }
 
-  function appendMessage(botId: string, message: Message) {
-    setBots((list) =>
-      list.map((item) =>
-        item.id === botId
-          ? { ...item, messages: [...item.messages, message], updatedAt: message.at }
-          : item,
-      ),
-    );
-  }
-
-  function patchMessage(botId: string, messageId: string, patch: Partial<Message>) {
-    setBots((list) =>
-      list.map((bot) =>
-        bot.id === botId
-          ? {
-              ...bot,
-              messages: bot.messages.map((m) => (m.id === messageId ? { ...m, ...patch } : m)),
-            }
-          : bot,
-      ),
-    );
-  }
-
   async function takeOver() {
     setPane("computer");
     setControlling(true);
     setComputerWide(true);
     setDesktopSession((s) => s + 1);
-    try {
-      await fetch("/api/desktop/show", { method: "POST" });
-    } catch {
-      /* ignore */
-    }
+    await api("POST", "desktop/show").catch(() => undefined);
   }
 
   function releaseComputer() {
@@ -429,105 +305,12 @@ export default function App() {
     setComputerWide(false);
   }
 
-
-  async function sendText(botId: string, text: string) {
-    if (!text.trim() || workingRef.current) return;
-    const bot = botsRef.current.find((b) => b.id === botId);
-    if (!bot) return;
-
-    workingRef.current = botId;
-    setWorkingId(botId);
-    appendMessage(botId, { id: uid(), role: "user", text, at: Date.now() });
-
-    if (online === false) {
-      appendMessage(botId, {
-        id: uid(),
-        role: "assistant",
-        text: OFFLINE_REPLY,
-        at: Date.now(),
-        failed: true,
-      });
-      workingRef.current = null;
-      setWorkingId(null);
-      return;
-    }
-
-    try {
-      const persona = isEgg(bot.id) ? eggPersona(botsRef.current) : bot.prompt;
-      // Recent turns so follow-ups ("continue", "delete it") have context.
-      const history = bot.messages
-        .filter((m) => (m.role === "user" || m.role === "assistant") && m.text.trim())
-        .slice(-16)
-        .map((m) => ({
-          role: m.role as "user" | "assistant",
-          text: stripBotOps(m.text).slice(0, 3000),
-        }));
-      const result: AgentTaskResult = await sendChat(text, { id: bot.id, prompt: persona }, history);
-      const shot = result.screenshot_base64
-        ? `data:image/png;base64,${result.screenshot_base64}`
-        : undefined;
-      if (shot) {
-        setLastShot(shot);
-        setPane("computer");
-      }
-      if (result.url) setLastUrl(result.url);
-      if ((result.activity?.length ?? 0) > 0 && !shot) setPane("activity");
-      const parsed = isEgg(bot.id)
-        ? parseBotOps(result.reply || "")
-        : { clean: stripBotOps(result.reply || "") || "Done.", ops: [] };
-      const applied = parsed.ops.length
-        ? applyEggOps(botsRef.current, parsed.ops, uid)
-        : { bots: botsRef.current, handoffs: [], deleted: [] };
-      // ask_user also returns needs_user, but with a question: that is a chat
-      // reply, not a request to hand over the computer.
-      const wantsComputer = result.status === "needs_user" && !result.question;
-      // Say plainly when an op named a bot that does not exist, instead of
-      // letting the reply claim it happened.
-      const known = new Set(botsRef.current.map((b) => b.name.trim().toLowerCase()));
-      const missing = parsed.ops
-        .filter((op) => op.op !== "create" && op.name && !known.has(op.name.trim().toLowerCase()))
-        .map((op) => op.name);
-      const note = missing.length ? `\n\n(No bot named ${[...new Set(missing)].join(", ")}, so nothing happened for it.)` : "";
-      const reply: Message = {
-        id: uid(),
-        role: "assistant",
-        text: (parsed.clean || "Done.") + note,
-        at: Date.now(),
-        activity: result.activity ?? [],
-        failed: result.status === "failed",
-        root: result.root_approval,
-        handoff: wantsComputer,
-      };
-      const nextBots = applied.bots.map((item) =>
-        item.id === botId ? { ...item, messages: [...item.messages, reply], updatedAt: reply.at } : item,
-      );
-      botsRef.current = nextBots;
-      setBots(nextBots);
-      setActiveId((cur) => (nextBots.some((b) => b.id === cur) ? cur : botId));
-      handoffsRef.current.push(...applied.handoffs);
-      if (wantsComputer) takeOver();
-    } catch (err) {
-      appendMessage(botId, {
-        id: uid(),
-        role: "assistant",
-        text: err instanceof Error ? err.message : "Something went wrong.",
-        at: Date.now(),
-        failed: true,
-      });
-    } finally {
-      workingRef.current = null;
-      setWorkingId(null);
-      refreshStatus();
-      const next = handoffsRef.current.shift();
-      if (next) void sendText(next.id, next.text);
-    }
-  }
-
   async function onSend() {
     const text = input.trim();
-    if (!active) return;
-    setInput("");
-    await sendText(active.id, text);
+    if (!text || !active || sending) return;
+    setSending(true);
+    if (await act("POST", `bots/${active.id}/messages`, { text })) setInput("");
+    setSending(false);
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
@@ -537,90 +320,41 @@ export default function App() {
     }
   }
 
-  async function onRoot(botId: string, messageId: string, approval: RootApproval, allow: boolean) {
-    if (workingRef.current) return;
-    workingRef.current = botId;
-    setWorkingId(botId);
+  async function onRoot(message: Message, allow: boolean) {
+    if (!message.root) return;
+    setSending(true);
+    setError("");
     try {
-      const result = await decideRoot(approval, allow);
-      patchMessage(botId, messageId, { rootSettled: true });
-      appendMessage(botId, {
-        id: uid(),
-        role: "assistant",
-        text: allow ? result.reply : "Denied. That root command did not run.",
-        at: Date.now(),
-        failed: result.status === "failed",
-      });
+      await decideRoot(message.root, allow);
     } catch (err) {
-      appendMessage(botId, {
-        id: uid(),
-        role: "assistant",
-        text: err instanceof Error ? err.message : "Root approval failed.",
-        at: Date.now(),
-        failed: true,
-      });
-    } finally {
-      workingRef.current = null;
-      setWorkingId(null);
+      setError(err instanceof Error ? err.message : "That did not work.");
     }
+    await refresh();
+    setSending(false);
   }
 
-  function saveDraft(event: FormEvent) {
+  async function saveDraft(event: FormEvent) {
     event.preventDefault();
     if (!draft) return;
-    const name = draft.name.trim();
-    const prompt = draft.prompt.trim();
-    if (!name || !prompt) return;
-    if (draft.id) {
-      setBots((list) =>
-        list.map((bot) =>
-          bot.id === draft.id
-            ? {
-                ...bot,
-                name,
-                prompt,
-                look: lookIndex(draft.look, bot.look),
-                color: COLORS[lookIndex(draft.look, bot.look)],
-              }
-            : bot,
-        ),
-      );
-      setDraft(null);
-      return;
-    }
-    const bot: Bot = {
-      id: uid(),
-      name,
-      prompt,
-      color: COLORS[lookIndex(draft.look, 0)],
-      look: lookIndex(draft.look, 0),
-      pinned: false,
-      messages: [],
-      updatedAt: Date.now(),
+    const bot = {
+      name: draft.name.trim(),
+      prompt: draft.prompt.trim(),
+      look: draft.look,
+      pinned: bots.find((b) => b.id === draft.id)?.pinned ?? false,
     };
-    setBots((list) => [bot, ...list]);
-    setActiveId(bot.id);
-    setDraft(null);
-    setInput("");
+    if (!bot.name || !bot.prompt) return;
+    if (await act(draft.id ? "PUT" : "POST", draft.id ? `bots/${draft.id}` : "bots", bot)) setDraft(null);
   }
 
   function removeBot(id: string) {
-    if (isEgg(id) || bots.length < 2) return;
-    const next = bots.filter((bot) => bot.id !== id);
-    setBots(next);
-    if (activeId === id) setActiveId(next[0].id);
+    void act("DELETE", `bots/${id}`);
     setDraft(null);
     setMenu(null);
   }
 
   function togglePin(id: string) {
-    if (isEgg(id)) {
-      setMenu(null);
-      return;
-    }
-    setBots((list) =>
-      list.map((bot) => (bot.id === id ? { ...bot, pinned: !bot.pinned } : bot)),
-    );
+    const bot = bots.find((b) => b.id === id);
+    if (bot) void act("PUT", `bots/${id}`, { name: bot.name, prompt: bot.prompt, look: bot.look, pinned: !bot.pinned });
     setMenu(null);
   }
 
@@ -637,12 +371,7 @@ export default function App() {
   }
 
   function clearChat() {
-    if (!active) return;
-    setBots((list) =>
-      list.map((bot) =>
-        bot.id === active.id ? { ...bot, messages: [], updatedAt: Date.now() } : bot,
-      ),
-    );
+    if (active) void act("DELETE", `bots/${active.id}/messages`);
   }
 
   function toggleTheme() {
@@ -714,7 +443,7 @@ export default function App() {
               onClick={() => setActiveId(bot.id)}
               onContextMenu={(event) => openBotMenu(event, bot.id)}
             >
-              <Character look={bot.look} size="row" working={workingId === bot.id} />
+              <Character look={bot.look} size="row" working={isWorking(bot.id)} />
               <div className="bot-meta">
                 <div className="bot-name-row">
                   <span className="bot-name">{bot.name}</span>
@@ -730,9 +459,12 @@ export default function App() {
         <div className="conn-status">
           <span className={`status-dot ${online ? "online" : "offline"}`} />
           <div>
-            <div className="conn-title">{online ? "Computer connected" : "Not connected"}</div>
-            <div className="conn-sub">{sshHost}</div>
+            <div className="conn-title">{online ? "Server connected" : "Not connected"}</div>
+            <div className="conn-sub">{sshHost === "local" ? "This computer" : sshHost || "Not set up yet"}</div>
           </div>
+          <button type="button" className="tools-badge-btn" onClick={() => setShowSetup(true)}>
+            Settings
+          </button>
           <button
             type="button"
             className="tools-badge-btn"
@@ -748,7 +480,7 @@ export default function App() {
         {active && (
           <>
             <header className="thread-head">
-              <Character look={active.look} size="head" working={workingId === active.id} />
+              <Character look={active.look} size="head" working={isWorking(active.id)} />
               <div className="thread-id">
                 <h2>{active.name}</h2>
                 <p>{active.prompt}</p>
@@ -783,7 +515,7 @@ export default function App() {
             <div className="messages">
               {active.messages.length === 0 && (
                 <div className="hero-stage">
-                  <Character look={active.look} size="hero" working={workingId === active.id} />
+                  <Character look={active.look} size="hero" working={isWorking(active.id)} />
                   <h2>{active.name}</h2>
                   <p>{active.prompt}</p>
                 </div>
@@ -791,12 +523,12 @@ export default function App() {
               {active.messages.map((message) => (
                 <div key={message.id} className={`bubble-row ${message.role}`}>
                   {message.role === "assistant" && (
-                    <Character look={active.look} size="bubble" working={workingId === active.id} />
+                    <Character look={active.look} size="bubble" working={isWorking(active.id)} />
                   )}
                   <div className={`bubble ${message.role} ${message.failed ? "failed" : ""}`}>
-                    <div className="bubble-text">{stripBotOps(message.text)}</div>
+                    <div className="bubble-text">{message.text}</div>
                     <div className="bubble-time">{clock(message.at)}</div>
-                    {message.handoff && !message.handoffSettled && (
+                    {message.handoff && (
                       <div className="handoff-card">
                         <div className="handoff-label">Computer is ready</div>
                         <p>Do this step on the computer. Don’t paste passwords or codes into the chat.</p>
@@ -807,11 +539,13 @@ export default function App() {
                           <button
                             type="button"
                             className="deny"
-                            disabled={workingId !== null}
                             onClick={() => {
-                              patchMessage(active.id, message.id, { handoffSettled: true });
-                              setControlling(false);
-                              void sendText(active.id, "I'm done. Continue where you left off.");
+                              releaseComputer();
+                              void act("POST", `messages/${message.id}/settle`).then(() =>
+                                act("POST", `bots/${active.id}/messages`, {
+                                  text: "I'm done. Continue where you left off.",
+                                }),
+                              );
                             }}
                           >
                             I'm done
@@ -819,24 +553,24 @@ export default function App() {
                         </div>
                       </div>
                     )}
-                    {message.root && !message.rootSettled && (
+                    {message.root?.state === "pending" && (
                       <div className="root-card">
                         <div className="root-label">Root command requested</div>
-                        <code>{message.root.command}</code>
+                        <pre>{message.root.command}</pre>
                         <div className="root-reason">{message.root.reason}</div>
                         <div className="root-actions">
                           <button
                             type="button"
-                            disabled={workingId !== null}
-                            onClick={() => onRoot(active.id, message.id, message.root!, true)}
+                            disabled={sending}
+                            onClick={() => onRoot(message, true)}
                           >
                             Approve
                           </button>
                           <button
                             type="button"
                             className="deny"
-                            disabled={workingId !== null}
-                            onClick={() => onRoot(active.id, message.id, message.root!, false)}
+                            disabled={sending}
+                            onClick={() => onRoot(message, false)}
                           >
                             Deny
                           </button>
@@ -846,6 +580,14 @@ export default function App() {
                   </div>
                 </div>
               ))}
+              {isBusy(active.id) && (
+                <div className="bubble-row assistant">
+                  <div className="bubble assistant">
+                    {isWorking(active.id) ? "Working… you can close the app." : "Waiting for its turn…"}
+                  </div>
+                </div>
+              )}
+              {error && <div className="tool-card-error">{error}</div>}
               <div ref={bottomRef} />
             </div>
 
@@ -856,20 +598,34 @@ export default function App() {
                   onChange={(event) => setInput(event.target.value)}
                   onKeyDown={onKeyDown}
                   placeholder={online ? `Message ${active.name}…` : linkNote}
-                  disabled={online === false || workingId !== null}
+                  disabled={online === false}
                   rows={1}
                 />
-                <button
-                  type="button"
-                  className="send-btn"
-                  aria-label="Send"
-                  disabled={!input.trim() || workingId !== null || online === false}
-                  onClick={onSend}
-                >
-                  <svg viewBox="0 0 24 24" aria-hidden="true">
-                    <path d="M3.4 11.2 20 4.2c.7-.3 1.4.4 1.1 1.1l-7 16.6c-.3.8-1.5.7-1.7-.1l-2.2-7.2-7.2-2.2c-.8-.2-.9-1.4-.1-1.7Z" />
-                  </svg>
-                </button>
+                {isBusy(active.id) && !input.trim() ? (
+                  <button
+                    type="button"
+                    className="send-btn"
+                    aria-label="Stop"
+                    title="Stop after the current step"
+                    onClick={() => act("POST", `bots/${active.id}/stop`)}
+                  >
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <rect x="6" y="6" width="12" height="12" rx="2" />
+                    </svg>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="send-btn"
+                    aria-label="Send"
+                    disabled={!input.trim() || sending || online === false}
+                    onClick={onSend}
+                  >
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M3.4 11.2 20 4.2c.7-.3 1.4.4 1.1 1.1l-7 16.6c-.3.8-1.5.7-1.7-.1l-2.2-7.2-7.2-2.2c-.8-.2-.9-1.4-.1-1.7Z" />
+                    </svg>
+                  </button>
+                )}
               </div>
             </footer>
           </>
@@ -893,9 +649,23 @@ export default function App() {
             Activity
             {activity.length > 0 && <span className="tab-count">{activity.length}</span>}
           </button>
+          <button
+            type="button"
+            className={pane === "schedules" ? "active" : ""}
+            onClick={() => setPane("schedules")}
+          >
+            Schedules
+          </button>
         </div>
 
-        {pane === "computer" ? (
+        {pane === "schedules" && active ? (
+          <Schedules
+            key={active.id}
+            bot={active}
+            schedules={server.schedules.filter((s) => s.bot_id === active.id)}
+            act={act}
+          />
+        ) : pane === "computer" ? (
           <>
             <div className="computer-toolbar">
               {controlling ? (
@@ -952,9 +722,9 @@ export default function App() {
                 </div>
               )}
             </div>
-            {lastUrl && (
-              <div className="url-bar" title={lastUrl}>
-                {lastUrl}
+            {server.screen.url && (
+              <div className="url-bar" title={server.screen.url}>
+                {server.screen.url}
               </div>
             )}
           </>
@@ -975,7 +745,7 @@ export default function App() {
                   </span>
                   <span className="log-step">step {entry.step}</span>
                 </div>
-                {entry.detail && <div className="log-detail">{stripBotOps(entry.detail)}</div>}
+                {entry.detail && <div className="log-detail">{entry.detail}</div>}
               </div>
             ))}
           </div>
@@ -999,7 +769,7 @@ export default function App() {
           <button
             type="button"
             className="danger"
-            disabled={isEgg(menu.id) || bots.length < 2}
+            disabled={isEgg(menu.id)}
             onClick={() => removeBot(menu.id)}
           >
             Delete bot
@@ -1045,7 +815,7 @@ export default function App() {
               />
             </label>
             <div className="modal-actions">
-              {draft.id && bots.length > 1 && !isEgg(draft.id) && (
+              {draft.id && !isEgg(draft.id) && (
                 <button type="button" className="danger" onClick={() => removeBot(draft.id!)}>
                   Delete
                 </button>
@@ -1061,13 +831,17 @@ export default function App() {
           </form>
         </div>
       )}
+      {showSetup && <Setup connected={online === true} onClose={() => setShowSetup(false)} />}
       {/* Tools & MCP Modal */}
       {showToolsModal && (
         <div className="modal-backdrop" onClick={() => setShowToolsModal(false)}>
           <div className="modal tools-modal" onClick={(event) => event.stopPropagation()}>
             <div className="modal-header">
               <h2>Local Tools & Capabilities</h2>
-              <p>Plugins and MCP servers execute locally on your laptop.</p>
+              <p>
+                These run on this machine. Bots can use them only while the app is open, and only if you turn that on
+                in Settings. {server.laptop_tools ? "It is on." : "It is off."}
+              </p>
               <div className="modal-tabs">
                 <button
                   type="button"

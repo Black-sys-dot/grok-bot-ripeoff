@@ -1,91 +1,85 @@
 # Grok Ripeoff
 
-An autonomous multi-bot assistant pairing local Python plugins and Model Context Protocol (MCP) servers with a shared remote cloud computer.
+Bots that work around the clock on their own computer. Give one a job, close your laptop, and read the result later.
 
-![Grok Ripeoff Interface](docs/assets/screenshot.png)
+![Grok Ripeoff](docs/assets/screenshot.png)
 
----
+It has two separate parts:
 
-## Overview
+| App, on your computer | Server, always on |
+|---|---|
+| Chat with your bots | Runs the bots, their tasks and schedules |
+| Watch or control their screen | Has their browser, files and commands |
+| Approve risky commands | Keeps the chats and your API key |
 
-**Grok Ripeoff** is an Electron and FastAPI application designed for agentic workflows. It connects multiple autonomous bot personas to:
-1. **Your Local Machine**: Running local Python plugins and MCP servers directly on your laptop (file access, notes, clipboard, system telemetry).
-2. **A Remote Cloud Computer**: Controlling a headless browser and desktop environment over an encrypted SSH tunnel with live VNC view and interactive takeover.
+The server can be a VPS, a local VM, or the same computer as the app. Bots work for as long as the server is on.
 
----
+## Install
 
-## Key Features
+You need 64-bit Linux and an [OpenRouter API key](https://openrouter.ai/keys).
 
-### 🧩 Local Plugins System
-Built-in plugins execute locally in Python with zero external dependencies:
-- **Local Files (`local_files`)**: Search, read, and list files and folders on your machine, guarded by built-in security blocks preventing access to private keys (`~/.ssh`, `~/.gnupg`, etc.).
-- **Local Notes (`local_notes`)**: Create, list, and read personal markdown scratchpad notes stored in your isolated user data directory.
-- **Local System (`local_system`)**: Access CPU/RAM stats and native Wayland/X11 clipboard reading and writing (`wl-copy`/`wl-paste`, `xclip`).
-- **Extensible**: Simply drop any `.py` plugin into `plugins/` or `~/.local/share/grok-ripeoff/user-data/plugins/` and hit **Reload Plugins**.
+1. Download **[Grok-Ripeoff-x86_64.AppImage](https://github.com/Black-sys-dot/grok-bot-ripeoff/releases/latest/download/Grok-Ripeoff-x86_64.AppImage)** and open it:
+   ```bash
+   chmod +x Grok-Ripeoff-x86_64.AppImage
+   ./Grok-Ripeoff-x86_64.AppImage
+   ```
+   If it says FUSE is missing, add `--appimage-extract-and-run`.
+2. Choose where your bots run and click **Install**. This takes a few minutes.
+   - **My server**: any Linux VPS or VM you can reach as root with an SSH key. 1 GB of RAM works, 2 GB is better. Docker is installed for you if it's missing.
+   - **This computer**: needs [Docker](https://docs.docker.com/get-docker/).
+3. Paste your API key and set the most you want to spend per day.
 
-### 🔌 Model Context Protocol (MCP) Support
-Native MCP client supporting both:
-- **Local stdio servers**: Spawns processes (e.g. `npx`, `python`) communicating via JSON-RPC 2.0 (e.g. `notion-mcp-server`, `youtube-mcp`).
-- **Remote HTTP / SSE servers**: Connects over Streamed HTTP / SSE (e.g. `https://huggingface.co/mcp`).
-- **In-App Management**: Dedicated **Tools Modal** in the chat interface to inspect active tools, view statuses, and add or delete MCP servers on the fly.
+## Using it
 
-### 🛡️ Zero-Leak Credential Sanitization
-- Active regex sanitizer (`bridge/sanitize.py`) intercepts all tool outputs, activity logs, and chat messages.
-- Automatically redacts API keys and tokens (`sk-*`, `hf_*`, `ntn_*`, Bearer tokens, private keys) before they can ever reach the LLM prompt, the chat UI, or outbound network calls.
+- **Dr. Egg** makes other bots. Tell it what you want.
+- **Schedules** run a task every day or every few minutes. When a bot suggests one, it stays off until you turn it on.
+- **Take control** lets you use the bots' screen, for example to log in somewhere.
+- **Root commands** wait until you approve them. Only the exact command you saw runs.
+- **Tools** adds plugins and MCP servers from your own computer. Bots can use them only while the app is open, and only if you turn that on in Settings.
 
-### 🖥️ Shared Cloud Computer & Live Takeover
-- Every bot shares the same remote cloud computer on the right panel.
-- Live VNC screen viewing with instant **Take control** handoff when manual intervention (CAPTCHAs, logins) is required.
-- Human-in-the-loop root command approval gate.
+## Security
 
-### 📦 Clean Data Isolation & Production Versioning
-- **User Data Isolation**: User data (`bots.json`, `notes/`, `mcp_servers.json`, session caches) is kept strictly in `~/.local/share/grok-ripeoff/user-data/`, completely separated from application binaries.
-- **Atomic Version Upgrades**: Packaged versions live in `~/.local/share/grok-ripeoff/versions/v1` and are linked atomically to `current`, ensuring zero risk of data loss during updates.
+- Your API key stays on the server, in a container where bots can't run commands. The app and the bots can't read it back.
+- Bots' commands run in a second container. It can't reach the first one, your network, the server's other services or cloud metadata.
+- No part of the server is reachable from the internet. The app connects over your SSH login.
+- Known key formats are removed from text before it goes to the AI provider. Other private text is not, so don't give bots secrets.
+- **A web page can still trick a bot.** A tricked bot can use any account you logged in to on its screen, so keep email and banking off it.
+- Also set a credit limit on your key at OpenRouter.
 
----
+To check an installed server yourself, run `tests/container_audit.sh` on it.
 
-## Project Structure
+## Remove the server
 
-```
-├── agent/            # Remote agent server running on cloud VPS (Playwright, VNC, root-gate)
-├── app/              # Desktop Electron + React + TypeScript frontend
-│   ├── src/          # React components, chat threads, live desktop viewer
-│   └── electron/     # Electron main and preload processes
-├── bridge/           # Local Python orchestrator & API bridge
-│   ├── agent.py      # Local tool orchestrator (Plugins + MCP + Cloud VPS)
-│   ├── mcp.py        # Stdio & HTTP Model Context Protocol client
-│   ├── plugins.py    # Local Python plugin loader and registry
-│   └── sanitize.py   # Outbound & prompt credential sanitizer
-├── docs/             # Documentation and screenshots
-│   └── assets/       # UI screenshots and visual assets
-├── plugins/          # Built-in local plugins (files, notes, system)
-└── scripts/          # Packaging, launching, and deployment scripts
+```bash
+docker rm -f grok-server grok-computer
+docker volume rm grok-home grok-data grok-token grok-server-secrets
+docker rmi grok-server grok-computer
 ```
 
----
+## Development
 
-## Getting Started
+Needs Node.js 22.12+, Python 3.10+ and Docker.
 
-### Prerequisites
-- **Node.js**: v18+ & npm
-- **Python**: 3.10+
-- **Linux**: Wayland or X11 desktop environment
+```
+app/            The desktop app (Electron, React)
+bridge/         The app's local half: connects it to the server
+plugins/        Tools that run on your own computer
+server/         Runs the bots
+agent/          Runs inside the bots' computer
+deploy/docker/  Both containers and their installer
+```
 
-### Installation & Packaging
+```bash
+(cd app && npm ci)
+bash scripts/run-app.sh                          # run from source
+bash scripts/deploy-docker.sh <ssh-host>         # install or update a server
+bridge/.venv/bin/pip install -r server/requirements.txt
+bridge/.venv/bin/python -m unittest discover tests
+bash scripts/build-appimage.sh                   # build the download
+```
 
-1. Install frontend dependencies:
-   ```bash
-   cd app && npm install
-   ```
+To publish a version, push a tag such as `v1.0.0`. GitHub tests it, builds it and adds it to Releases.
 
-2. Package into version 1:
-   ```bash
-   bash scripts/package-version.sh v1
-   ```
+## License
 
-3. Install desktop launcher and icon:
-   ```bash
-   bash scripts/install-desktop-entry.sh
-   ```
-
-You can now launch **Grok Ripeoff** directly from your application launcher or dock, or by running `grok-ripeoff` in your terminal.
+[MIT](LICENSE)

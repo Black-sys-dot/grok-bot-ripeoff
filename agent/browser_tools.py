@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from typing import Any
 
 from patchright.sync_api import Page
@@ -36,7 +37,7 @@ def execute_browser_tool(page: Page, name: str, args: dict[str, Any]) -> dict[st
             suggested = download.suggested_filename or "download"
             from agent.config import DOWNLOADS_DIR
 
-            dest = DOWNLOADS_DIR / suggested
+            dest = DOWNLOADS_DIR / Path(suggested).name
             download.save_as(str(dest))
             return {"ok": True, "detail": f"saved {dest}"}
 
@@ -73,7 +74,7 @@ def execute_browser_tool(page: Page, name: str, args: dict[str, Any]) -> dict[st
             return {"ok": True, "detail": f"scrolled {direction} {amount}px"}
 
         if name == "browser_wait":
-            seconds = float(args.get("seconds", 2))
+            seconds = min(max(float(args.get("seconds", 2)), 0), 30)
             time.sleep(seconds)
             return {"ok": True, "detail": f"waited {seconds}s"}
 

@@ -1,0 +1,9 @@
+# Allowlist: nothing reaches the images unless it is named here.
+*
+!agent/*.py
+!agent/requirements.lock
+!server/*.py
+!server/requirements.lock
+!bridge/__init__.py
+!bridge/sanitize.py
+!deploy/docker/entrypoint.sh

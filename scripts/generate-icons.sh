@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SRC="/home/black/.gemini/antigravity-cli/brain/b403e4fd-947b-4a84-8ea6-2aeeedb37db0/.user_uploaded/uploaded_media_1793895748594.jpg"
-MASK_SRC="/home/black/.local/share/zani-harness/versions/v1/.zani-icons/icon.png"
+SRC="${1:?Usage: $0 <source-image> [mask.png]}"
+MASK_SRC="${2:-}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 echo "==> Cropping source image and applying squircle mask..."

@@ -6,6 +6,7 @@ Provides safe access to files on the user's laptop.
 from __future__ import annotations
 
 import fnmatch
+import os
 from pathlib import Path
 from typing import Any
 
@@ -18,32 +19,43 @@ PLUGIN_META = {
 
 MAX_FILE_BYTES = 500_000  # 500 KB limit for reading text files into context
 
-BLOCKED_SENSITIVE_PARTS = {
-    ".ssh",
-    ".gnupg",
-    ".aws",
-    ".azure",
-    ".kube",
-    ".docker",
-    "id_rsa",
-    "id_ed25519",
-    "id_ecdsa",
-    "id_dsa",
-    "shadow",
-    "gshadow",
-    "sudoers",
-    ".bash_history",
-    ".zsh_history",
+# Where files may be read from. Leaves out /proc, /run and /etc, which hold
+# other programs' secrets (/proc/self/environ has this app's API key).
+ALLOWED_ROOTS = [Path.home().resolve(), Path("/mnt"), Path("/media"), Path("/run/media")]
+
+BLOCKED_NAMES = ["id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*", "*.pem", "*.key", "*.p12", "*.pfx",
+                 "*.kdbx", "*.keystore", "*.token", "credentials*.json", "client_secret*.json",
+                 "service-account*.json", "mcp_servers.json"]
+
+SKIP_DIRS = {"node_modules", "__pycache__"}
+MAX_SEARCH_DEPTH = 3
+
+BLOCKED = {
+    "ok": False,
+    "error": "Blocked for security: only regular files in your home folder or external drives can be "
+    "opened, not hidden files, hidden folders, or files that hold keys.",
 }
 
 
 def _resolve_path(raw: str) -> Path:
     p = Path(raw).expanduser()
-    if not p.is_absolute():
-        p = (Path.home() / p).resolve()
-    else:
-        p = p.resolve()
-    return p
+    return (p if p.is_absolute() else Path.home() / p).resolve()
+
+
+def _is_allowed(target: Path) -> bool:
+    """Check a resolved path, so a symlink can't lead somewhere blocked.
+
+    Hidden files are refused as a whole. That is where nearly every program
+    keeps its logins (.ssh, .env, .netrc, .config, browser profiles), and a
+    list of known names would always miss some.
+    """
+    for root in ALLOWED_ROOTS:
+        if target.is_relative_to(root):
+            parts = target.relative_to(root).parts
+            return not any(part.startswith(".") for part in parts) and not any(
+                fnmatch.fnmatch(part.lower(), pattern) for part in parts for pattern in BLOCKED_NAMES
+            )
+    return False
 
 
 def local_list_directory(path: str = "") -> dict[str, Any]:
@@ -52,9 +64,9 @@ def local_list_directory(path: str = "") -> dict[str, Any]:
     Args:
         path: Directory path. Defaults to home directory if empty.
     """
-    target = _resolve_path(path) if path else Path.home()
-    if not target.exists():
-        return {"ok": False, "error": f"Path not found: {target}"}
+    target = _resolve_path(path)
+    if not _is_allowed(target):
+        return BLOCKED
     if not target.is_dir():
         return {"ok": False, "error": f"Not a directory: {target}"}
 
@@ -87,25 +99,23 @@ def local_read_file(path: str) -> dict[str, Any]:
         path: Path to the file.
     """
     target = _resolve_path(path)
-    if any(part in BLOCKED_SENSITIVE_PARTS for part in target.parts):
-        return {"ok": False, "error": "Access to sensitive credentials/keys is blocked for security."}
-
+    if not _is_allowed(target):
+        return BLOCKED
     if not target.is_file():
         return {"ok": False, "error": f"File not found: {target}"}
 
     try:
-        stat = target.stat()
-        if stat.st_size > MAX_FILE_BYTES:
+        size = target.stat().st_size
+        if size > MAX_FILE_BYTES:
             return {
                 "ok": False,
-                "error": f"File is too large ({stat.st_size} bytes). Limit is {MAX_FILE_BYTES} bytes.",
+                "error": f"File is too large ({size} bytes). Limit is {MAX_FILE_BYTES} bytes.",
             }
-        content = target.read_text(encoding="utf-8", errors="replace")
         return {
             "ok": True,
             "path": str(target),
-            "size": stat.st_size,
-            "content": content,
+            "size": size,
+            "content": target.read_text(encoding="utf-8", errors="replace"),
         }
     except PermissionError:
         return {"ok": False, "error": f"Permission denied reading {target}"}
@@ -117,31 +127,34 @@ def local_search_files(folder: str = "", pattern: str = "*") -> dict[str, Any]:
     """Search for files matching a pattern in a local folder (depth 3 max).
 
     Args:
-        folder: Folder to search in. Defaults to current or home directory.
+        folder: Folder to search in. Defaults to home directory.
         pattern: Wildcard search pattern (e.g. '*.py', '*.pdf', 'notes*').
     """
-    base = _resolve_path(folder) if folder else Path.home()
+    base = _resolve_path(folder)
+    if not _is_allowed(base):
+        return BLOCKED
     if not base.is_dir():
         return {"ok": False, "error": f"Folder not found: {base}"}
 
-    matches = []
-    try:
-        for p in base.rglob(pattern):
-            # Ignore hidden dirs like .git, node_modules
-            if any(part.startswith(".") or part in ("node_modules", ".venv") for part in p.parts):
+    matches: list[dict[str, Any]] = []
+    for root, dirs, files in os.walk(base):
+        here = Path(root)
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in SKIP_DIRS)
+        for name in dirs + sorted(files):
+            if name.startswith(".") or not fnmatch.fnmatch(name.lower(), pattern.lower()):
                 continue
-            if len(p.relative_to(base).parts) > 3:
-                continue
+            item = here / name
             matches.append({
-                "path": str(p),
-                "is_dir": p.is_dir(),
-                "size_bytes": p.stat().st_size if p.is_file() else None,
+                "path": str(item),
+                "is_dir": name in dirs,
+                "size_bytes": item.stat().st_size if item.is_file() else None,
             })
             if len(matches) >= 50:
-                break
-        return {"ok": True, "base": str(base), "pattern": pattern, "matches": matches}
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+                return {"ok": True, "base": str(base), "pattern": pattern, "matches": matches}
+        # Stop descending here rather than walking the whole disk and filtering.
+        if len(here.relative_to(base).parts) >= MAX_SEARCH_DEPTH - 1:
+            dirs.clear()
+    return {"ok": True, "base": str(base), "pattern": pattern, "matches": matches}
 
 
 TOOLS = [

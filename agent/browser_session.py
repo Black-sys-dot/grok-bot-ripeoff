@@ -3,7 +3,6 @@ from __future__ import annotations
 import os
 import subprocess
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, TypeVar
 
@@ -175,76 +174,6 @@ class BrowserSession:
                 return fn(self._ensure())
 
         return self.call(_go)
-
-    def run_actions(self, actions: list[dict[str, Any]]) -> dict[str, Any]:
-        return self.with_page(lambda page: self._run_actions_on(page, actions))
-
-    def _run_actions_on(self, page: Page, actions: list[dict[str, Any]]) -> dict[str, Any]:
-        results: list[dict[str, Any]] = []
-        for i, action in enumerate(actions):
-            kind = action.get("type")
-            if not kind:
-                raise ValueError(f"action[{i}] missing type")
-
-            if kind == "goto":
-                url = action["url"]
-                page.goto(url, wait_until=action.get("wait_until", "domcontentloaded"))
-                results.append({"type": kind, "url": url, "title": page.title()})
-
-            elif kind == "click":
-                selector = action["selector"]
-                page.click(selector, timeout=action.get("timeout", 30000))
-                results.append({"type": kind, "selector": selector})
-
-            elif kind == "type":
-                selector = action["selector"]
-                text = action["text"]
-                page.fill(selector, text, timeout=action.get("timeout", 30000))
-                results.append({"type": kind, "selector": selector})
-
-            elif kind == "press":
-                selector = action.get("selector")
-                key = action["key"]
-                if selector:
-                    page.press(selector, key, timeout=action.get("timeout", 30000))
-                else:
-                    page.keyboard.press(key)
-                results.append({"type": kind, "key": key, "selector": selector})
-
-            elif kind == "select":
-                selector = action["selector"]
-                value = action["value"]
-                page.select_option(selector, value, timeout=action.get("timeout", 30000))
-                results.append({"type": kind, "selector": selector, "value": value})
-
-            elif kind == "wait":
-                ms = int(action.get("ms", 1000))
-                time.sleep(ms / 1000.0)
-                results.append({"type": kind, "ms": ms})
-
-            elif kind == "wait_for_selector":
-                selector = action["selector"]
-                state = action.get("state", "visible")
-                page.wait_for_selector(selector, state=state, timeout=action.get("timeout", 30000))
-                results.append({"type": kind, "selector": selector, "state": state})
-
-            else:
-                raise ValueError(f"unknown action type: {kind}")
-
-        screenshot_path = SCREENSHOTS_DIR / f"last-{int(time.time())}.png"
-        page.screenshot(path=str(screenshot_path), full_page=False)
-
-        return {
-            "ok": True,
-            "results": results,
-            "url": page.url,
-            "title": page.title(),
-            "screenshot": str(screenshot_path),
-        }
-
-    def run_agent(self, fn: Callable[[None], T]) -> T:
-        """Run a whole agent task on the browser thread so it can use the page freely."""
-        return self.call(fn, None)
 
     def shutdown(self) -> None:
         try:

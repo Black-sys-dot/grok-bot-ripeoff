@@ -1,4 +1,5 @@
 import { app, BrowserWindow, nativeTheme, shell } from "electron";
+import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import os from "node:os";
@@ -23,6 +24,35 @@ const START_URL = process.env.ELECTRON_START_URL || "http://127.0.0.1:8787";
 const DIRNAME = path.dirname(fileURLToPath(import.meta.url));
 const ICON_PNG = path.join(DIRNAME, "..", "icon.png");
 const ICON_SVG = path.join(DIRNAME, "..", "icon.svg");
+
+// The downloaded app carries its own Python and starts the bridge itself. From
+// source, the launcher script does that.
+if (app.isPackaged) {
+  const root = path.join(process.resourcesPath, "root");
+  const env = { ...process.env, PYTHONDONTWRITEBYTECODE: "1", PYTHONNOUSERSITE: "1" };
+  // Set by AppImage for the app itself; they would break ssh and docker.
+  for (const name of ["LD_LIBRARY_PATH", "PYTHONHOME", "PYTHONPATH"]) delete env[name];
+  const bridge = spawn(path.join(root, "python", "bin", "python3"), ["-m", "bridge", "--with-parent"], {
+    cwd: root,
+    env,
+    stdio: ["ignore", "inherit", "inherit"],
+  });
+  bridge.on("error", (err) => console.error(`Could not start the bridge: ${err.message}`));
+  app.on("will-quit", () => bridge.kill());
+}
+
+function openExternal(url) {
+  try {
+    const { protocol } = new URL(url);
+    if (protocol === "https:" || protocol === "http:") {
+      shell.openExternal(url);
+      return;
+    }
+  } catch {
+    /* malformed */
+  }
+  console.warn(`Blocked external URL: ${url}`);
+}
 
 let mainWindow = null;
 let retryCount = 0;
@@ -53,18 +83,12 @@ function createWindow() {
     }
   });
 
+  // The app needs no camera, microphone, location or notifications.
+  mainWindow.webContents.session.setPermissionRequestHandler((_wc, _permission, done) => done(false));
+
   // Safe external link handling: allow only http/https schemes
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    try {
-      const parsed = new URL(url);
-      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
-        shell.openExternal(url);
-      } else {
-        console.warn(`Blocked attempt to open untrusted scheme: ${url}`);
-      }
-    } catch {
-      console.warn(`Blocked malformed URL: ${url}`);
-    }
+    openExternal(url);
     return { action: "deny" };
   });
 
@@ -75,7 +99,7 @@ function createWindow() {
       const targetOrigin = new URL(navigationUrl).origin;
       if (targetOrigin !== allowedOrigin) {
         event.preventDefault();
-        shell.openExternal(navigationUrl);
+        openExternal(navigationUrl);
       }
     } catch {
       event.preventDefault();

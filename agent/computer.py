@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import os
+import re
+import signal
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -14,7 +17,8 @@ from agent.config import DOWNLOADS_DIR, HOME
 
 MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024
 MAX_READ_BYTES = 100_000
-SECRET_ENV = {"OPENROUTER_API_KEY", "GROK_AGENT_TOKEN"}
+MAX_OUTPUT_BYTES = 8000
+COMMAND_TIMEOUT = 60
 COMPUTER_TOOL_NAMES = frozenset({"download_file", "list_files", "read_file", "run_command"})
 
 
@@ -73,17 +77,17 @@ def read_file(path: str) -> dict[str, Any]:
     file = inside_home(path)
     if not file.is_file():
         raise ValueError("not a file")
-    data = file.read_bytes()[:MAX_READ_BYTES]
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError:
+    with file.open("rb") as handle:
+        data = handle.read(MAX_READ_BYTES)
+    if b"\0" in data:
         return {"ok": True, "detail": f"{file} is binary ({file.stat().st_size} bytes)"}
+    text = data.decode("utf-8", errors="replace")
     return {"ok": True, "detail": text}
 
 
 def run_command(command: str, cwd: str | None = None) -> dict[str, Any]:
-    lowered = command.lower()
-    if any(word in lowered for word in ("sudo", "pkexec", "grok-root-")):
+    if re.search(r"\b(sudo|pkexec)\b", command):
+        # A hint for the model, not the barrier: this user has no root access.
         return {
             "ok": False,
             "detail": "That needs root. Call run_root so the user can approve the exact command.",
@@ -91,22 +95,33 @@ def run_command(command: str, cwd: str | None = None) -> dict[str, Any]:
     folder = inside_home(cwd, HOME)
     if not folder.is_dir():
         raise ValueError("cwd is not a directory")
-    env = {k: v for k, v in os.environ.items() if k not in SECRET_ENV}
-    env["HOME"] = str(HOME)
-    completed = subprocess.run(
-        command,
-        shell=True,
-        cwd=folder,
-        env=env,
-        text=True,
-        capture_output=True,
-        timeout=60,
-    )
-    output = (completed.stdout + completed.stderr).strip()
-    if len(output) > 8000:
-        output = output[:8000] + "\n…(truncated)"
-    status = "ok" if completed.returncode == 0 else f"exit {completed.returncode}"
-    return {"ok": completed.returncode == 0, "detail": f"{status}\n{output}".strip()}
+    env = {**os.environ, "HOME": str(HOME)}
+    # A file, not a pipe: a program left running in the background ("xterm &")
+    # would hold a pipe open and block this call until it exits.
+    with tempfile.TemporaryFile() as out:
+        proc = subprocess.Popen(
+            command,
+            shell=True,
+            cwd=folder,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            code = proc.wait(timeout=COMMAND_TIMEOUT)
+            status = "ok" if code == 0 else f"exit {code}"
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            code, status = -1, f"stopped after {COMMAND_TIMEOUT}s"
+        out.seek(0)
+        output = out.read(MAX_OUTPUT_BYTES + 1)
+    text = output[:MAX_OUTPUT_BYTES].decode("utf-8", errors="replace").strip()
+    if len(output) > MAX_OUTPUT_BYTES:
+        text += "\n…(truncated)"
+    return {"ok": code == 0, "detail": f"{status}\n{text}".strip()}
 
 
 def execute_computer_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:

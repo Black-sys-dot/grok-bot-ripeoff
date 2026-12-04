@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import importlib.util
 import inspect
-import json
 import logging
 import os
 from pathlib import Path
@@ -135,7 +134,8 @@ class PluginRegistry:
         self.reload()
 
     def reload(self) -> None:
-        self.plugins.clear()
+        # Built aside and swapped in, so a running chat never sees half a list.
+        plugins: dict[str, LocalPlugin] = {}
         search_dirs = [PROJECT_PLUGINS_DIR, USER_PLUGINS_DIR]
 
         for p_dir in search_dirs:
@@ -146,10 +146,9 @@ class PluginRegistry:
                     continue
                 p_id = file_path.stem
                 plugin = LocalPlugin(p_id, file_path)
-                if plugin.load():
-                    self.plugins[p_id] = plugin
-                else:
-                    self.plugins[p_id] = plugin  # Keep with error reported
+                plugin.load()  # on failure it stays listed, with its error
+                plugins[p_id] = plugin
+        self.plugins = plugins
 
     def get_definitions(self, enabled_plugins: list[str] | None = None) -> list[dict[str, Any]]:
         """Return OpenAI tool calling schemas for all active plugin tools."""
