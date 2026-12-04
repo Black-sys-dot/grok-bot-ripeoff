@@ -2,9 +2,18 @@
 
 Bots that work around the clock on their own computer. Give one a job, close your laptop, and read the result later.
 
-![Grok Ripeoff](docs/assets/screenshot.png)
+![A bot reporting a price drop and asking to install a package](docs/assets/screenshot.png)
 
-It has two separate parts:
+**What bots can do**
+
+- Browse websites, fill in forms and download files
+- Run commands and work with files on their own Linux computer
+- Repeat tasks on a schedule, even while your laptop is off
+- Make other bots for you
+
+**[Install](#install)** · **[Use it](#use-it)** · **[Security](#security)** · **[Update or remove](#update-or-remove)** · **[Problems](#problems)** · **[Development](#development)**
+
+## How it works
 
 | App, on your computer | Server, always on |
 |---|---|
@@ -12,43 +21,139 @@ It has two separate parts:
 | Watch or control their screen | Has their browser, files and commands |
 | Approve risky commands | Keeps the chats and your API key |
 
-The server can be a VPS, a local VM, or the same computer as the app. Bots work for as long as the server is on.
+The server can be a VPS, a virtual machine, or the same computer as the app. Bots work for as long as the server is on.
 
 ## Install
 
-You need 64-bit Linux and an [OpenRouter API key](https://openrouter.ai/keys).
+**You need:**
 
-1. Download **[Grok-Ripeoff-x86_64.AppImage](https://github.com/Black-sys-dot/grok-bot-ripeoff/releases/latest/download/Grok-Ripeoff-x86_64.AppImage)** and open it:
-   ```bash
-   chmod +x Grok-Ripeoff-x86_64.AppImage
-   ./Grok-Ripeoff-x86_64.AppImage
-   ```
-   If it says FUSE is missing, add `--appimage-extract-and-run`.
-2. Choose where your bots run and click **Install**. This takes a few minutes.
-   - **My server**: any Linux VPS or VM you can reach as root with an SSH key. 1 GB of RAM works, 2 GB is better. Docker is installed for you if it's missing.
-   - **This computer**: needs [Docker](https://docs.docker.com/get-docker/).
-3. Paste your API key and set the most you want to spend per day.
+- A 64-bit (x86-64) Linux computer for the app
+- An [OpenRouter API key](https://openrouter.ai/keys), which pays for the AI model
+- Somewhere to run the bots:
 
-## Using it
+| | My server (24/7) | This computer |
+|---|---|---|
+| Bots work | Always | While your computer is on |
+| Needs | A Linux VPS or VM with root access over SSH | [Docker](https://docs.docker.com/get-docker/) |
+| Memory | 1 GB works, 2 GB is better | |
+| Free disk space | 3 GB | 3 GB |
 
-- **Dr. Egg** makes other bots. Tell it what you want.
-- **Schedules** run a task every day or every few minutes. When a bot suggests one, it stays off until you turn it on.
-- **Take control** lets you use the bots' screen, for example to log in somewhere.
-- **Root commands** wait until you approve them. Only the exact command you saw runs.
-- **Tools** adds plugins and MCP servers from your own computer. Bots can use them only while the app is open, and only if you turn that on in Settings.
+### 1. Get the app
+
+```bash
+curl -LO https://github.com/Black-sys-dot/grok-bot-ripeoff/releases/latest/download/Grok-Ripeoff-x86_64.AppImage
+chmod +x Grok-Ripeoff-x86_64.AppImage
+./Grok-Ripeoff-x86_64.AppImage
+```
+
+If it says FUSE is missing, add `--appimage-extract-and-run` to the last command.
+
+### 2. Let the app reach your server
+
+Skip this step if the bots will run on your own computer. Replace `203.0.113.5` with your server's address:
+
+```bash
+ssh-keygen -t ed25519            # only if you don't have an SSH key yet
+ssh-copy-id root@203.0.113.5
+ssh root@203.0.113.5             # should log in without asking for the server's password
+```
+
+If your key has a passphrase, run `ssh-add` before opening the app.
+
+### 3. Install the server from the app
+
+<img src="docs/assets/settings.png" alt="The Settings window" width="340" align="right">
+
+1. Open **Settings**.
+2. Choose **My server** and enter `root@203.0.113.5`, or choose **This computer**.
+3. Click **Install** and wait a few minutes. On a server, Docker is installed if it's missing.
+4. Paste your OpenRouter API key.
+5. Set the most you want to spend per day. It starts at $2.
+6. Click **Save**.
+
+You can pick any OpenRouter model that supports tool calling. Leave **Model** empty for the default.
+
+<br clear="right">
+
+## Use it
+
+**Start with Dr. Egg.** It makes bots from a description:
+
+> Make a bot that checks Hacker News every morning and sends me the 5 best AI stories.
+
+You can also make one yourself with **+**.
+
+| To do this | Do that |
+|---|---|
+| Give a bot work | Send it a message. You can close the app while it works. |
+| See what it did | Open **Activity**. |
+| Use the bots' screen | Click **Take control**, for example to log in to a site. Bots also ask you to when they hit a login or CAPTCHA. |
+| Allow a root command | Read it, then click **Approve** or **Deny**. Only the exact command you saw runs. |
+| Stop a bot | Click the stop button. It stops after the current step. |
+
+All bots share one computer and take turns.
+
+### Schedules
+
+<img src="docs/assets/schedules.png" alt="The Schedules tab" width="340" align="right">
+
+Open **Schedules** to run a task every day or every few minutes (15 or more).
+
+You can also ask the bot to do it: "Do this every day at 8." A schedule made by a bot stays off until you turn it on.
+
+<br clear="right">
+
+### Plugins and MCP servers
+
+These let bots use things on your own computer, such as your notes, files or clipboard. They are off until you allow them in **Settings**, and work only while the app is open. Scheduled tasks can't use them.
+
+Add MCP servers under **Tools**. To write a plugin, put a Python file in `~/.local/share/grok-ripeoff/user-data/plugins/`:
+
+```python
+PLUGIN_META = {"name": "Dice", "description": "Rolls dice."}
+
+def roll(sides: int) -> dict:
+    import random
+    return {"ok": True, "result": random.randint(1, sides)}
+
+TOOLS = [{"name": "roll", "description": "Roll a die.", "func": roll}]
+```
+
+Plugins run with your full user rights, so only add ones you trust.
 
 ## Security
 
-- Your API key stays on the server, in a container where bots can't run commands. The app and the bots can't read it back.
-- Bots' commands run in a second container. It can't reach the first one, your network, the server's other services or cloud metadata.
-- No part of the server is reachable from the internet. The app connects over your SSH login.
-- Known key formats are removed from text before it goes to the AI provider. Other private text is not, so don't give bots secrets.
-- **A web page can still trick a bot.** A tricked bot can use any account you logged in to on its screen, so keep email and banking off it.
-- Also set a credit limit on your key at OpenRouter.
+- **Your API key stays on the server**, in a container where bots can't run commands. The app and the bots can't read it back.
+- **Bots are boxed in.** Their commands run in a second container that can't reach the first one, your network, the server's other services or cloud metadata.
+- **Nothing is open to the internet.** The app connects over your SSH login.
+- **Spending is limited** per day. Set a credit limit on your OpenRouter key too.
 
-To check an installed server yourself, run `tests/container_audit.sh` on it.
+**What it can't protect you from:**
 
-## Remove the server
+- A web page can trick a bot, and a tricked bot can use any account you logged in to on its screen. Keep email and banking off it.
+- Chats and the pages bots read are sent to OpenRouter and the model's provider. Known key formats are removed first, but other private text is not, so don't give bots secrets.
+
+To check your own server, copy `tests/container_audit.sh` to it and run it as root. It attacks the server the way a hijacked bot would.
+
+## Update or remove
+
+**Update the app:** download it again.
+
+**Update the server:** your chats, files and settings are kept.
+
+```bash
+git clone https://github.com/Black-sys-dot/grok-bot-ripeoff.git
+cd grok-bot-ripeoff
+bash scripts/deploy-docker.sh root@203.0.113.5
+```
+
+If the bots run on your own computer, use this as the last command instead:
+
+```bash
+GROK_LOCAL_DIR=~/.local/share/grok-ripeoff/user-data/computer sh deploy/docker/install.sh
+```
+
+**Remove the server.** This deletes your bots, chats and their files for good:
 
 ```bash
 docker rm -f grok-server grok-computer
@@ -56,9 +161,27 @@ docker volume rm grok-home grok-data grok-token grok-server-secrets
 docker rmi grok-server grok-computer
 ```
 
+## Problems
+
+| Problem | Try this |
+|---|---|
+| The app can't connect | Check that `ssh root@203.0.113.5` logs in without asking for anything. |
+| Install fails | Read the log in Settings. Low disk space and a stopped Docker are the usual causes. |
+| A bot stops with an API error | Check your key and credit at [OpenRouter](https://openrouter.ai/activity). |
+| A bot says the daily limit is reached | Raise it in Settings, or wait until tomorrow. |
+| Something else | Run `docker logs grok-server` on the server, then [open an issue](https://github.com/Black-sys-dot/grok-bot-ripeoff/issues). Remove anything private from the log first. |
+
 ## Development
 
 Needs Node.js 22.12+, Python 3.10+ and Docker.
+
+```bash
+(cd app && npm ci)
+bash scripts/run-app.sh                          # run from source
+bridge/.venv/bin/pip install -r server/requirements.txt
+bridge/.venv/bin/python -m unittest discover tests
+bash scripts/build-appimage.sh                   # build the download
+```
 
 ```
 app/            The desktop app (Electron, React)
@@ -67,15 +190,6 @@ plugins/        Tools that run on your own computer
 server/         Runs the bots
 agent/          Runs inside the bots' computer
 deploy/docker/  Both containers and their installer
-```
-
-```bash
-(cd app && npm ci)
-bash scripts/run-app.sh                          # run from source
-bash scripts/deploy-docker.sh <ssh-host>         # install or update a server
-bridge/.venv/bin/pip install -r server/requirements.txt
-bridge/.venv/bin/python -m unittest discover tests
-bash scripts/build-appimage.sh                   # build the download
 ```
 
 To publish a version, push a tag such as `v2.0.1`. GitHub tests it, builds it and adds it to Releases.
