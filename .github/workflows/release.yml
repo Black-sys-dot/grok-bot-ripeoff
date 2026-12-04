@@ -1,4 +1,4 @@
-# Push a tag like v1.0.0 to build the app and publish it on the Releases page.
+# Push a tag like v2.0.1 to build the app and publish it on the Releases page.
 name: Release
 on:
   push:

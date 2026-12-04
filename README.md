@@ -78,7 +78,7 @@ bridge/.venv/bin/python -m unittest discover tests
 bash scripts/build-appimage.sh                   # build the download
 ```
 
-To publish a version, push a tag such as `v1.0.0`. GitHub tests it, builds it and adds it to Releases.
+To publish a version, push a tag such as `v2.0.1`. GitHub tests it, builds it and adds it to Releases.
 
 ## License
 
