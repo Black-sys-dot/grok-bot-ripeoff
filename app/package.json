@@ -1,7 +1,7 @@
 {
   "name": "grok-ripeoff-app",
   "private": true,
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Chat with bots that use your tools and their own cloud computer",
   "author": "Black-sys-dot",
   "desktopName": "grok-ripeoff.desktop",
