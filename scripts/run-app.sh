@@ -2,7 +2,6 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SSH_HOST="${GROK_SSH_HOST:-webeye-vps}"
 MODE="${1:-}"
 BRIDGE_PORT=8787
 BRIDGE_PID=""
@@ -17,35 +16,6 @@ trap cleanup EXIT INT TERM
 
 log() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31m!!\033[0m %s\n' "$*" >&2; exit 1; }
-
-forward_port() {
-  local port="$1"
-  # nc without a deadline can sit on a half-open port. ssh -f returns only
-  # after the remote accepts, so a silent VPS leaves the script stuck here.
-  if nc -z -w 1 127.0.0.1 "$port" 2>/dev/null; then
-    log "Tunnel already up on :${port}"
-    return 0
-  fi
-  log "Opening SSH tunnel for :${port}"
-  if timeout 10 ssh -f -N \
-    -o BatchMode=yes \
-    -o ConnectTimeout=8 \
-    -o ConnectionAttempts=1 \
-    -o ExitOnForwardFailure=yes \
-    -o ServerAliveInterval=30 \
-    -L "${port}:127.0.0.1:${port}" \
-    "$SSH_HOST" >/tmp/grok-tunnel-${port}.log 2>&1; then
-    log "Tunnel up on :${port}"
-  else
-    log "Tunnel for :${port} did not connect. Opening the window anyway."
-  fi
-}
-
-start_tunnel() {
-  [[ "$MODE" == "--no-tunnel" ]] && return 0
-  forward_port 8765
-  forward_port 6080
-}
 
 ensure_python_deps() {
   [[ -d "$ROOT/bridge/.venv" ]] || python3 -m venv "$ROOT/bridge/.venv"
@@ -72,7 +42,7 @@ start_bridge() {
   BRIDGE_PID=$!
 
   for _ in $(seq 1 40); do
-    if curl -sf --max-time 1 "http://127.0.0.1:${BRIDGE_PORT}/api/status" -o /dev/null; then
+    if curl -sf --max-time 1 "http://127.0.0.1:${BRIDGE_PORT}/api/health" -o /dev/null; then
       log "Bridge is ready"
       return 0
     fi
@@ -84,7 +54,9 @@ start_bridge() {
 
 launch_electron() {
   local url="$1"
-  local flags=(--no-sandbox)
+  local flags=()
+  # Chromium's sandbox needs user namespaces; only go without it where they are off.
+  unshare -Ur true 2>/dev/null || flags+=(--no-sandbox)
 
   # Without an explicit ozone platform, Electron starts but never creates a
   # renderer on this Wayland session.
@@ -97,12 +69,9 @@ launch_electron() {
   env -u ELECTRON_RUN_AS_NODE ELECTRON_START_URL="$url" "$ELECTRON_BIN" . "${flags[@]}"
 }
 
-start_tunnel
 ensure_python_deps
 ensure_node_deps
 
-export GROK_SSH_HOST="$SSH_HOST"
-export GROK_AGENT_BASE_URL="${GROK_AGENT_BASE_URL:-http://127.0.0.1:8765}"
 
 if [[ "$MODE" == "--dev" ]]; then
   start_bridge

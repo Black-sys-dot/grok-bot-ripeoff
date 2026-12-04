@@ -1,0 +1,44 @@
+# Push a tag like v1.0.0 to build the app and publish it on the Releases page.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - run: pip install --require-hashes --only-binary :all: -r bridge/requirements.lock
+      - run: pip install --require-hashes --only-binary :all: -r server/requirements.lock
+      - run: python -m unittest discover tests
+      - run: npm ci
+        working-directory: app
+      - run: bash scripts/build-appimage.sh
+      # The only step that can write to the repository gets its own job below.
+      - run: mkdir out && mv release/Grok-Ripeoff-x86_64.AppImage release/SHA256SUMS out/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app
+          path: out
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: app
+      - run: sha256sum -c SHA256SUMS && gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes Grok-Ripeoff-x86_64.AppImage SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}

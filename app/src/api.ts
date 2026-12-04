@@ -30,99 +30,94 @@ export type MCPServerInfo = {
   error?: string;
 };
 
-export type AgentStatus = {
-  bridge: string;
-  agent_base: string;
-  ssh_host: string;
-  token_configured: boolean;
-  tunnel?: { agent: boolean; desktop: boolean; error: string };
-  remote: { reachable: boolean; body?: unknown; error?: string };
-  plugins?: { total: number; items: PluginInfo[] };
-  mcp?: { total: number; items: MCPServerInfo[] };
-};
+export type ActivityEntry = { step: number; kind: string; title: string; detail: string };
 
-export type ActivityEntry = {
-  step: number;
-  kind: string;
-  title: string;
-  detail: string;
-};
+export type RootApproval = { id: string; command: string; reason: string; state: "pending" | "approved" | "denied" };
 
-export type RootApproval = {
+export type Message = {
   id: string;
-  command: string;
-  reason: string;
-  approval_token: string;
+  role: "user" | "assistant";
+  text: string;
+  at: number;
+  activity?: ActivityEntry[];
+  failed?: boolean;
+  scheduled?: boolean;
+  root?: RootApproval;
+  handoff?: boolean;
 };
 
-export type AgentTaskResult = {
-  status: string;
-  reply: string;
-  activity: ActivityEntry[];
-  question?: string;
-  url?: string;
-  screenshot_base64?: string;
-  root_approval?: RootApproval;
+export type Bot = {
+  id: string;
+  name: string;
+  prompt: string;
+  look: number;
+  pinned: boolean;
+  messages: Message[];
+  updatedAt: number;
 };
 
-export async function fetchStatus(): Promise<AgentStatus> {
-  const r = await fetch("/api/status");
-  if (!r.ok) throw new Error(await r.text());
-  return r.json();
-}
+export type Schedule = {
+  id: string;
+  bot_id: string;
+  task: string;
+  every_minutes: number | null;
+  daily_at: string | null;
+  enabled: number;
+  next_run: number;
+};
 
-export async function fetchBots(): Promise<{ bots: unknown[]; activeId: string } | null> {
-  const r = await fetch("/api/bots");
-  if (!r.ok) return null;
-  const data = (await r.json()) as { bots?: unknown[]; activeId?: string };
-  if (!Array.isArray(data.bots)) return null;
-  return { bots: data.bots, activeId: data.activeId || "" };
-}
+/** Only `rev` is sent when nothing changed since the last one. */
+export type ServerState = {
+  rev: number;
+  bots: Bot[];
+  running: { bot_id: string; activity: ActivityEntry[] } | null;
+  queued: string[];
+  schedules: Schedule[];
+  screen: { rev: number; url: string };
+  laptop_tools: number;
+};
 
-export async function saveBots(payload: { bots: unknown[]; activeId: string }): Promise<void> {
-  const r = await fetch("/api/bots", {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  if (!r.ok) throw new Error(await r.text());
-}
-
-export type ChatTurn = { role: "user" | "assistant"; text: string };
-
-export async function sendChat(
-  message: string,
-  bot: { id: string; prompt: string },
-  history: ChatTurn[] = [],
-): Promise<AgentTaskResult> {
-  const r = await fetch("/api/chat", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ message, bot_id: bot.id, persona: bot.prompt, history }),
-  });
-  if (!r.ok) {
-    const detail = await r.text();
-    throw new Error(detail || r.statusText);
+/** FastAPI errors arrive as {"detail": ...}; show the message, not the JSON. */
+async function errorText(r: Response): Promise<string> {
+  const body = await r.text();
+  try {
+    const { detail } = JSON.parse(body);
+    if (typeof detail === "string") return detail;
+    if (Array.isArray(detail)) return detail.map((item) => item.msg).join("; ");
+  } catch {
+    /* not JSON */
   }
+  return body || r.statusText;
+}
+
+async function call<T>(method: string, url: string, body?: unknown): Promise<T> {
+  const r = await fetch(url, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!r.ok) throw new Error(await errorText(r));
   return r.json();
 }
 
-export async function decideRoot(
-  approval: RootApproval,
-  allow: boolean,
-): Promise<{ status: string; reply: string }> {
-  const r = await fetch("/api/root/decide", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      id: approval.id,
-      approval_token: approval.approval_token,
-      allow,
-    }),
-  });
-  if (!r.ok) throw new Error(await r.text());
-  return r.json();
-}
+/** The server that runs the bots. */
+export const api = <T = unknown>(method: string, path: string, body?: unknown) =>
+  call<T>(method, `/api/server/${path}`, body);
+
+export const decideRoot = ({ id, command }: RootApproval, allow: boolean) =>
+  call("POST", "/api/root/decide", { id, command, allow });
+
+/** Settings of the app on this machine. */
+export type LocalSettings = {
+  computer: string;
+  laptop_tools: boolean;
+  install: { state: "idle" | "running" | "done" | "failed"; log: string[] };
+};
+
+export const fetchSettings = () => call<LocalSettings>("GET", "/api/settings");
+export const saveSettings = (body: { computer?: string; laptop_tools?: boolean }) =>
+  call<LocalSettings>("PUT", "/api/settings", body);
+export const installServer = () => call<LocalSettings["install"]>("POST", "/api/computer/install");
 
 export async function fetchPlugins(): Promise<PluginInfo[]> {
   const r = await fetch("/api/plugins");
@@ -157,12 +152,12 @@ export async function addMCPServer(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ name, config }),
   });
-  if (!r.ok) throw new Error(await r.text());
+  if (!r.ok) throw new Error(await errorText(r));
   return r.json();
 }
 
 export async function deleteMCPServer(name: string): Promise<MCPServerInfo[]> {
   const r = await fetch(`/api/mcp/server/${encodeURIComponent(name)}`, { method: "DELETE" });
-  if (!r.ok) throw new Error(await r.text());
+  if (!r.ok) throw new Error(await errorText(r));
   return r.json();
 }

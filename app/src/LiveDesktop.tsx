@@ -13,7 +13,7 @@ export function LiveDesktop({ active }: { active: boolean }) {
     (async () => {
       const mod = await import("@novnc/novnc");
       if (cancelled) return;
-      const rfb = new mod.default(target, "ws://127.0.0.1:6080");
+      const rfb = new mod.default(target, `ws://${location.host}/api/desktop/ws`);
       rfb.scaleViewport = true;
       rfb.resizeSession = false;
       rfb.background = "#3a4a6b";

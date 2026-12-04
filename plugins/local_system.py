@@ -9,7 +9,6 @@ import os
 import platform
 import shutil
 import subprocess
-import time
 from typing import Any
 
 PLUGIN_META = {

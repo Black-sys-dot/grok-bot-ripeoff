@@ -68,11 +68,22 @@ PAGE_TEXT_SCRIPT = """
 """
 
 
+KEEP_SCREENSHOTS = 50
+
+
+def _prune(folder: Path) -> None:
+    """One is taken after every browser step; without this they fill the disk."""
+    shots = sorted(folder.glob("*.png"), key=lambda p: p.stat().st_mtime)
+    for old in shots[:-KEEP_SCREENSHOTS]:
+        old.unlink(missing_ok=True)
+
+
 def observe_page(page: Page, screenshots_dir: Path) -> dict[str, Any]:
     elements: list[dict[str, Any]] = page.evaluate(OBSERVE_SCRIPT)
     page_text: str = page.evaluate(PAGE_TEXT_SCRIPT)
     screenshot_path = screenshots_dir / f"observe-{int(time.time())}.png"
     page.screenshot(path=str(screenshot_path), full_page=False)
+    _prune(screenshots_dir)
     screenshot_b64 = base64.b64encode(screenshot_path.read_bytes()).decode("ascii")
 
     return {

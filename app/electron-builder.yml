@@ -1,0 +1,20 @@
+appId: io.github.black-sys-dot.grok-ripeoff
+productName: Grok Ripeoff
+directories:
+  output: ../release
+files:
+  - electron/**
+  - icon.png
+  - "!node_modules"
+extraResources:
+  # Filled by scripts/build-appimage.sh from an explicit list of files.
+  - from: ../release/stage
+    to: root
+afterPack: electron/after-pack.cjs
+linux:
+  target: AppImage
+  executableName: grok-ripeoff
+  icon: icon.png
+  category: Network
+  artifactName: Grok-Ripeoff-x86_64.AppImage
+publish: null

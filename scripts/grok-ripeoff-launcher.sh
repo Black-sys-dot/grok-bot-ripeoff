@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Fallback repo root is baked in so launching from ~/.local/bin never falls back to ~/.local
-BAKED_REPO="/home/black/Projects/grok-bot-ripeoff"
+BAKED_REPO="__REPO__"  # filled in by install-desktop-entry.sh
 if [[ -d "$HOME/.local/share/grok-ripeoff/current" ]]; then
   APP_ROOT="$HOME/.local/share/grok-ripeoff/current"
 elif [[ -d "$BAKED_REPO" ]]; then
@@ -13,6 +13,7 @@ fi
 
 USER_DATA="${GROK_USER_DATA:-$HOME/.local/share/grok-ripeoff/user-data}"
 LOG_DIR="$USER_DATA/logs"
+umask 077  # logs and user data are private
 mkdir -p "$LOG_DIR"
 
 LOG_FILE="$LOG_DIR/app.log"
@@ -31,7 +32,6 @@ echo "[$(date -Iseconds)] Starting Grok Ripeoff"
 echo "APP_ROOT=$APP_ROOT"
 echo "USER_DATA=$USER_DATA"
 
-SSH_HOST="${GROK_SSH_HOST:-webeye-vps}"
 BRIDGE_PORT=8787
 BRIDGE_PID=""
 ELECTRON_BIN="$APP_ROOT/app/node_modules/electron/dist/electron"
@@ -67,39 +67,18 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# 1. Forward SSH ports if not open (runs non-blocking check)
-forward_port() {
-  local port="$1"
-  if nc -z -w 1 127.0.0.1 "$port" 2>/dev/null; then
-    echo "Port $port already reachable"
-    return 0
-  fi
-  echo "Opening SSH tunnel for :${port} to $SSH_HOST"
-  timeout 4 ssh -f -N \
-    -o BatchMode=yes \
-    -o ConnectTimeout=3 \
-    -o ConnectionAttempts=1 \
-    -o ExitOnForwardFailure=yes \
-    -o ServerAliveInterval=20 \
-    -L "${port}:127.0.0.1:${port}" \
-    -- "$SSH_HOST" >"$LOG_DIR/tunnel-${port}.log" 2>&1 || {
-      echo "Notice: Initial tunnel for :$port did not connect immediately. Background monitor will retry."
-    }
-}
+# Earlier versions left their SSH tunnels running after the app closed, with the
+# cloud desktop open to every website on this machine.
+pkill -u "$(id -u)" -f '^ssh -f -N .*-L (8765:127\.0\.0\.1:8765|6080:127\.0\.0\.1:6080) ' || true
 
-forward_port 8765
-forward_port 6080
-
-# 2. Start bridge server if not already running
-if curl -sf --max-time 1 "http://127.0.0.1:${BRIDGE_PORT}/api/status" >/dev/null 2>&1; then
+# 1. Start bridge server (it also keeps the SSH tunnels up) if not already running
+if curl -sf --max-time 1 "http://127.0.0.1:${BRIDGE_PORT}/api/health" >/dev/null 2>&1; then
   echo "Bridge already running on :$BRIDGE_PORT"
 else
   echo "Starting bridge on :$BRIDGE_PORT"
   (
     cd "$APP_ROOT"
     export GROK_USER_DATA="$USER_DATA"
-    export GROK_SSH_HOST="$SSH_HOST"
-    export GROK_AGENT_BASE_URL="${GROK_AGENT_BASE_URL:-http://127.0.0.1:8765}"
     exec "$APP_ROOT/bridge/.venv/bin/python" -m uvicorn bridge.main:app \
       --host 127.0.0.1 --port "$BRIDGE_PORT" --log-level warning
   ) >> "$LOG_DIR/bridge.log" 2>&1 &
@@ -108,7 +87,7 @@ else
   # Wait for bridge with active health verification
   bridge_ready=false
   for _ in $(seq 1 40); do
-    if curl -sf --max-time 1 "http://127.0.0.1:${BRIDGE_PORT}/api/status" >/dev/null 2>&1; then
+    if curl -sf --max-time 1 "http://127.0.0.1:${BRIDGE_PORT}/api/health" >/dev/null 2>&1; then
       bridge_ready=true
       echo "Bridge is ready"
       break
@@ -126,14 +105,16 @@ else
   fi
 fi
 
-# 3. Build UI if dist is missing
+# 2. Build UI if dist is missing
 if [[ ! -f "$APP_ROOT/app/dist/index.html" ]]; then
   echo "Building app dist..."
   (cd "$APP_ROOT/app" && npm run build) >> "$LOG_FILE" 2>&1
 fi
 
-# 4. Launch Electron with proper Wayland window decorations and app IDs
-flags=(--no-sandbox)
+# 3. Launch Electron with proper Wayland window decorations and app IDs
+flags=()
+# Chromium's sandbox needs user namespaces; only go without it where they are off.
+unshare -Ur true 2>/dev/null || flags+=(--no-sandbox)
 if [[ "${XDG_SESSION_TYPE:-}" == "wayland" || -n "${WAYLAND_DISPLAY:-}" ]]; then
   flags+=(--ozone-platform=wayland --enable-features=WaylandWindowDecorations)
 fi
