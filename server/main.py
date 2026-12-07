@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 
 from bridge.sanitize import sanitize_sensitive_data as clean
 from server import config
-from server.runner import DEFAULT_DAILY_USD, Runner
+from server.runner import DEFAULT_DAILY_USD, Busy, Gone, Runner
 from server.store import EGG, Store
 
 os.umask(0o077)
@@ -256,6 +256,114 @@ def laptop_poll(body: Poll) -> dict[str, Any]:
 @app.post("/laptop/result")
 def laptop_result(body: CallResult) -> dict[str, bool]:
     RUNNER.laptop.finish(body.id, body.result)
+    return {"ok": True}
+
+
+# --- the user's own AI agent, through the MCP server on their machine ---
+# The agent and its model run there; this server only works the computer for it.
+class AgentStart(BaseModel):
+    bot: str = Field(min_length=1, max_length=60)
+    task: str = Field(min_length=1, max_length=10000)
+    wait: float = Field(default=30, ge=0, le=120)
+
+
+class AgentCall(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+
+class AgentNote(BaseModel):
+    ok: bool
+    title: str = Field(min_length=1, max_length=100)
+    detail: str = Field(max_length=40000)
+
+
+class AgentFinish(BaseModel):
+    reply: str = Field(min_length=1, max_length=20000)
+    failed: bool = False
+    handoff: bool = False
+
+
+def _named(name: str) -> dict[str, Any]:
+    bot = STORE.bot_named(name)
+    if not bot:
+        raise HTTPException(status_code=404, detail=f"There is no bot named {name!r}. list_bots shows them.")
+    return bot
+
+
+def _tool_names(bot_id: str) -> list[str]:
+    return [t["function"]["name"] for t in RUNNER.agent_tools(bot_id)]
+
+
+@app.get("/agent/bots")
+def agent_bots() -> dict[str, Any]:
+    working = (RUNNER.current or {}).get("bot_id")
+    return {
+        "busy": RUNNER.busy_text(),
+        "bots": [
+            {
+                "name": b["name"],
+                "job": clean(b["prompt"])[:300],
+                "working_now": b["id"] == working,
+                "schedules": len(STORE.rows("SELECT 1 FROM schedules WHERE bot_id=?", b["id"])),
+            }
+            for b in STORE.rows("SELECT * FROM bots ORDER BY pinned DESC, updatedAt DESC")
+        ],
+    }
+
+
+@app.get("/agent/bots/{name}")
+def agent_bot(name: str) -> dict[str, Any]:
+    bot = _named(name)
+    return {
+        "name": bot["name"],
+        "job": clean(bot["prompt"]),
+        "recent_chat": [
+            {"role": m["role"], "text": clean(m["text"])[:2000], "at": m["at"]} for m in STORE.messages(bot["id"])[-12:]
+        ],
+        "schedules": STORE.rows(
+            "SELECT id, task, every_minutes, daily_at, enabled FROM schedules WHERE bot_id=?", bot["id"]
+        ),
+        "tools": _tool_names(bot["id"]),
+    }
+
+
+@app.post("/agent/sessions")
+def agent_start(body: AgentStart) -> dict[str, Any]:
+    bot = _named(body.bot)
+    try:
+        session = RUNNER.begin_session(bot["id"], body.task, body.wait)
+    except Busy as exc:
+        raise HTTPException(status_code=409, detail=f"{exc} Try again in a minute.") from None
+    except Gone as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    return {"session": session["id"], "bot": bot["name"], "job": clean(bot["prompt"]), "tools": _tool_names(bot["id"])}
+
+
+@app.post("/agent/sessions/{session_id}/call")
+def agent_call(session_id: str, body: AgentCall) -> dict[str, Any]:
+    try:
+        result = RUNNER.session_call(session_id, body.name, body.arguments)
+    except Gone as exc:
+        raise HTTPException(status_code=410, detail=str(exc)) from None
+    return {"result": result, "screen": RUNNER.screen["rev"]}
+
+
+@app.post("/agent/sessions/{session_id}/note")
+def agent_note(session_id: str, body: AgentNote) -> dict[str, bool]:
+    try:
+        RUNNER.session_note(session_id, body.ok, body.title, body.detail)
+    except Gone as exc:
+        raise HTTPException(status_code=410, detail=str(exc)) from None
+    return {"ok": True}
+
+
+@app.post("/agent/sessions/{session_id}/finish")
+def agent_finish(session_id: str, body: AgentFinish) -> dict[str, bool]:
+    try:
+        RUNNER.end_session(session_id, body.reply, body.failed, body.handoff)
+    except Gone as exc:
+        raise HTTPException(status_code=410, detail=str(exc)) from None
     return {"ok": True}
 
 

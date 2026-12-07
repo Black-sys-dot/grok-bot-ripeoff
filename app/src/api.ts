@@ -42,6 +42,8 @@ export type Message = {
   activity?: ActivityEntry[];
   failed?: boolean;
   scheduled?: boolean;
+  /** Sent or written by the user's own AI agent, over MCP. */
+  agent?: boolean;
   root?: RootApproval;
   handoff?: boolean;
 };

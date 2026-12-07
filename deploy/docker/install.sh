@@ -14,6 +14,8 @@ install_docker() {
   if command -v apt-get >/dev/null; then
     # Without NEEDRESTART_SUSPEND, Ubuntu may restart the server's other services.
     apt-get update -qq && NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io
+    # BuildKit: without it, newer Docker rebuilds everything on every update.
+    NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker-buildx || true
   elif command -v dnf >/dev/null; then
     if grep -q '^ID=fedora' /etc/os-release; then
       dnf install -y moby-engine
@@ -58,10 +60,21 @@ else
   fi
 fi
 
+# One install at a time: two at once would undo each other's work.
+(umask 077; mkdir -p "$CONF")
+if command -v flock >/dev/null; then
+  exec 9>"$CONF/install.lock"
+  flock -n 9 || die "another install is still running here. Wait for it to finish, then try again."
+fi
+
 echo "==> Building"
+# The old builder keeps no cache on newer Docker, so every update would download everything again.
+if docker buildx version >/dev/null 2>&1; then
+  export DOCKER_BUILDKIT=1 BUILDKIT_PROGRESS=plain
+fi
 for name in computer server; do
   eval "old_$name=\$(docker image inspect -f '{{.Id}}' grok-$name 2>/dev/null || true)"
-  docker build -t grok-$name -f "$SRC/deploy/docker/$name.Dockerfile" "$SRC"
+  docker build --label grok-ripeoff=1 -t grok-$name -f "$SRC/deploy/docker/$name.Dockerfile" "$SRC"
 done
 
 # New tokens on every install. They only connect these parts to each other.
@@ -134,12 +147,22 @@ COMMON="--init --restart unless-stopped --network grok-net --dns 1.1.1.1 --dns 9
   --cap-drop ALL --security-opt no-new-privileges --ulimit core=0 --log-opt max-size=5m --log-opt max-file=2
   --sysctl net.ipv6.conf.all.disable_ipv6=1"
 
+# The user's AI agent may run on Claude, so the bots' computer must not reach it, even by accident.
+# Its browser blocks these sites and every subdomain (see agent/config.py); this covers other programs.
+BLOCKED_HOSTS=""
+for h in anthropic.com www.anthropic.com api.anthropic.com console.anthropic.com docs.anthropic.com \
+  support.anthropic.com status.anthropic.com statsig.anthropic.com mcp-proxy.anthropic.com \
+  claude.ai www.claude.ai api.claude.ai claude.com www.claude.com platform.claude.com code.claude.com \
+  docs.claude.com support.claude.com; do
+  BLOCKED_HOSTS="$BLOCKED_HOSTS --add-host $h:0.0.0.0 --add-host $h:::"
+done
+
 # The computer needs a few rights to set up its firewall; the bots' user gets none of them.
 # shellcheck disable=SC2086
 docker run -d --name grok-computer --hostname grok-computer $COMMON $SCREEN_PORT \
   --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add KILL \
   --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --cap-add NET_ADMIN --cap-add NET_RAW \
-  --pids-limit 1024 --shm-size 256m --oom-score-adj 500 \
+  --pids-limit 1024 --shm-size 256m --oom-score-adj 500 $BLOCKED_HOSTS \
   -v grok-home:/home/grok -v grok-token:/run/grok-token:ro grok-computer >/dev/null
 
 # shellcheck disable=SC2086
@@ -175,4 +198,6 @@ if [ -n "$OLD_HOME" ]; then
   # The version before Docker let the bots' user run root commands on this server.
   rm -f /etc/sudoers.d/grok-root /usr/local/sbin/grok-root-propose /usr/local/sbin/grok-root-run "$CONF/token"
 fi
+# Only this app's own leftover images: other software's are not ours to remove.
+docker image prune -f --filter label=grok-ripeoff=1 >/dev/null 2>&1 || true
 echo "==> The bot server is running."
