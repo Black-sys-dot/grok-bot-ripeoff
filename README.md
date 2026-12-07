@@ -11,7 +11,7 @@ Bots that work around the clock on their own computer. Give one a job, close you
 - Repeat tasks on a schedule, even while your laptop is off
 - Make other bots for you
 
-**[Install](#install)** · **[Use it](#use-it)** · **[Security](#security)** · **[Update or remove](#update-or-remove)** · **[Problems](#problems)** · **[Development](#development)**
+**[Install](#install)** · **[Use it](#use-it)** · **[Your own AI agent](#use-your-own-ai-agent)** · **[Security](#security)** · **[Update or remove](#update-or-remove)** · **[Problems](#problems)** · **[Development](#development)**
 
 ## How it works
 
@@ -120,6 +120,46 @@ TOOLS = [{"name": "roll", "description": "Roll a die.", "func": roll}]
 ```
 
 Plugins run with your full user rights, so only add ones you trust.
+
+## Use your own AI agent
+
+Instead of the OpenRouter model, an AI agent on your computer, such as Claude Code, Codex or Gemini CLI, can work as your bots. It connects over [MCP](https://modelcontextprotocol.io).
+
+```
+your agent        ← its AI model is only contacted from your computer
+   ⇅ MCP
+Grok Ripeoff      ← on your computer, started by your agent
+   ⇅ your SSH login
+the bots' computer on your server: browser, files, commands
+```
+
+Then ask it things like "Use News bot to find today's 10 top stories". It finds the bot, reads its job, works the bots' computer, and posts the answer in that bot's chat. You can watch it in the app.
+
+- **Bots keep working without your agent.** Chats from the app and schedules still use the OpenRouter model, also while your laptop is off. Your agent works only while it runs.
+- **One at a time.** Your agent reserves the computer for its task, and scheduled tasks wait. If it stops responding for 15 minutes, the bots get the computer back. **Stop** in the app ends its task.
+- **Managing bots.** Ask your agent to work as Dr. Egg to make, change or delete bots.
+- **Root commands** run without asking in the app. Your agent's own permission prompts are the check, so keep them on.
+- **The server can't reach Anthropic or Claude.** Those sites are blocked on the bots' computer, so they're only ever contacted from your computer.
+
+**Connect it.** Set up the app first: your agent uses the same server. Then add the MCP server to your agent:
+
+```bash
+# Claude Code
+claude mcp add grok-ripeoff -s user -- /path/to/Grok-Ripeoff-x86_64.AppImage --mcp
+
+# Codex
+codex mcp add grok-ripeoff -- /path/to/Grok-Ripeoff-x86_64.AppImage --mcp
+```
+
+For other agents, add it to their MCP settings:
+
+```json
+{ "mcpServers": { "grok-ripeoff": { "command": "/path/to/Grok-Ripeoff-x86_64.AppImage", "args": ["--mcp"] } } }
+```
+
+Running from source? Use `scripts/grok-mcp.sh` as the command instead.
+
+**Be careful:** web pages the bots read now reach your agent, which can act on your computer. Everything is marked as untrusted, but a page can still try to trick it. Don't let your agent run without permission prompts while it works as a bot.
 
 ## Security
 

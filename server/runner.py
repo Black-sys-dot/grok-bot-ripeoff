@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import threading
+import time
 import unicodedata
 import uuid
 from typing import Any
@@ -25,6 +27,11 @@ MAX_TOOL_CHARS = 30_000  # every result is resent on every step
 MAX_CALLS_PER_DAY = 1000  # backstop if a provider reports no price
 DEFAULT_DAILY_USD = "2"
 HISTORY = 24
+# An agent that stops calling, say because the laptop went to sleep, gives the computer back after this long.
+AGENT_IDLE_SECONDS = 15 * 60
+# Agents ask their user and finish in their own harness. Root runs from the user's machine, and message_bot
+# would hand the job to the OpenRouter model.
+NOT_FOR_AGENTS = {"finish_task", "ask_user", "handoff_computer", "run_root", "message_bot"}
 
 SYSTEM_PROMPT = """You are {name}, a bot that works around the clock on your own cloud computer. The user chats with
 you in an app that may be closed while you work; they read your reply when they are back.
@@ -61,6 +68,14 @@ def _clip(text: str) -> str:
     return text[:MAX_TOOL_CHARS] + f"\n…(truncated, {len(text)} characters in total)"
 
 
+class Busy(Exception):
+    """Another task has the computer."""
+
+
+class Gone(Exception):
+    """The agent's task has ended."""
+
+
 class Finished(Exception):
     """The task ends here with this reply."""
 
@@ -76,6 +91,10 @@ class Runner:
         self.screen: dict[str, Any] = {"rev": 0, "url": "", "png": ""}
         self._stop = threading.Event()
         self._quit = threading.Event()
+        # Whoever holds this uses the computer: a queued task, or a task driven by the user's own agent.
+        self.gate = threading.Lock()
+        self.session: dict[str, Any] | None = None
+        self._session_lock = threading.Lock()
         # trust_env off: a proxy in the environment would see the tokens.
         self.computer = httpx.Client(
             base_url=config.COMPUTER_URL, headers={"Authorization": f"Bearer {agent_token}"}, timeout=120, trust_env=False
@@ -97,35 +116,137 @@ class Runner:
         while not self._quit.wait(10):
             try:
                 self.store.queue_due_schedules()
+                self.expire_idle_session()
             except Exception:
                 logger.exception("scheduler")
 
+    def expire_idle_session(self) -> None:
+        session = self.session
+        if session and time.monotonic() - session["seen"] > AGENT_IDLE_SECONDS and not session["lock"].locked():
+            try:
+                self.end_session(session["id"], "My agent stopped responding, so I ended this task.", failed=True)
+            except Gone:
+                pass
+
     def _work(self) -> None:
         while not self._quit.is_set():
-            task = self.store.take_task()
+            task = None
+            if self.gate.acquire(timeout=1):
+                try:
+                    task = self.store.take_task()
+                    if task:
+                        self._do(task)
+                finally:
+                    self.gate.release()
             if not task:
                 with self.store.changed:
                     self.store.changed.wait(timeout=1)
-                continue
-            self._stop.clear()
-            self.current = {"bot_id": task["bot_id"], "activity": []}
-            extra: dict[str, Any]
-            try:
-                text, extra = self._run(task), {}
-            except Finished as done:
-                text, extra = done.text, done.extra
-            except Exception as exc:
-                logger.error("task failed: %s", clean(repr(exc)))
-                text, extra = f"Something went wrong: {exc}", {"failed": True}
-            activity, self.current = self.current["activity"], None
-            if self.store.bot(task["bot_id"]):  # it may have been deleted meanwhile
-                self.store.add_message(task["bot_id"], "assistant", clean(text) or "Done.", activity=activity, **extra)
-            self.store.end_task(task["n"])
+
+    def _do(self, task: dict[str, Any]) -> None:
+        self._stop.clear()
+        self.current = {"bot_id": task["bot_id"], "activity": []}
+        extra: dict[str, Any]
+        try:
+            text, extra = self._run(task), {}
+        except Finished as done:
+            text, extra = done.text, done.extra
+        except Exception as exc:
+            logger.error("task failed: %s", clean(repr(exc)))
+            text, extra = f"Something went wrong: {exc}", {"failed": True}
+        activity, self.current = self.current["activity"], None
+        if self.store.bot(task["bot_id"]):  # it may have been deleted meanwhile
+            self.store.add_message(task["bot_id"], "assistant", clean(text) or "Done.", activity=activity, **extra)
+        self.store.end_task(task["n"])
 
     def stop(self, bot_id: str) -> None:
         self.store.write("DELETE FROM tasks WHERE bot_id=? AND running=0", bot_id)
         if self.current and self.current["bot_id"] == bot_id:
             self._stop.set()
+        session = self.session
+        if session and session["bot_id"] == bot_id:
+            session["stopping"] = True  # refuses new calls now; a call in progress may take a while
+            threading.Thread(target=self._end_quietly, args=(session["id"],), daemon=True).start()
+
+    def _end_quietly(self, session_id: str) -> None:
+        try:
+            self.end_session(session_id, "Stopped.")
+        except Gone:
+            pass
+
+    # --- tasks driven by the user's own AI agent, over MCP on their machine ---
+    def busy_text(self) -> str:
+        current = self.current
+        if not current:
+            return ""
+        bot = self.store.bot(current["bot_id"])
+        who = bot["name"] if bot else "A bot"
+        return f"{who} is using the computer{' for your agent' if current.get('agent') else ''}."
+
+    def agent_tools(self, bot_id: str) -> list[dict[str, Any]]:
+        tools = CLOUD_TOOLS + SCHEDULE_TOOLS + (BOT_TOOLS if bot_id == EGG else [])
+        return [t for t in tools if t["function"]["name"] not in NOT_FOR_AGENTS]
+
+    def begin_session(self, bot_id: str, text: str, wait: float) -> dict[str, Any]:
+        if not self.gate.acquire(timeout=max(0.0, min(wait, 120.0))):
+            raise Busy(self.busy_text() or "The computer is busy.")
+        try:
+            if not self.store.bot(bot_id):
+                raise Gone("That bot no longer exists.")
+            session = {"id": uuid.uuid4().hex, "bot_id": bot_id, "step": 0, "seen": time.monotonic(), "lock": threading.Lock()}
+            self._stop.clear()
+            self.current = {"bot_id": bot_id, "activity": [], "agent": True}
+            self.store.add_message(bot_id, "user", clean(text), agent=True)
+            self.session = session
+            return session
+        except BaseException:
+            self.current = None
+            self.gate.release()
+            raise
+
+    def _session(self, session_id: str) -> dict[str, Any]:
+        session = self.session
+        if not session or session.get("stopping") or not hmac.compare_digest(session["id"].encode(), session_id.encode()):
+            raise Gone("This task has ended: it was finished, stopped in the app, or idle for too long. Start a new one.")
+        session["seen"] = time.monotonic()
+        return session
+
+    def session_call(self, session_id: str, name: str, args: dict[str, Any]) -> str:
+        session = self._session(session_id)
+        with session["lock"]:
+            self._session(session_id)  # it may have ended while this call waited
+            bot = self.store.bot(session["bot_id"])
+            if not bot:
+                raise Gone("That bot no longer exists.")
+            session["step"] += 1
+            allowed = {t["function"]["name"] for t in self.agent_tools(bot["id"])}
+            return _clip(clean(self._call(bot, session["step"], name, json.dumps(args), allowed)))
+
+    def session_note(self, session_id: str, ok: bool, title: str, detail: str) -> None:
+        session = self._session(session_id)
+        with session["lock"]:
+            session["step"] += 1
+            self._log(session["step"], "tool" if ok else "error", title, detail)
+
+    def end_session(self, session_id: str, reply: str, failed: bool = False, handoff: bool = False) -> None:
+        session = self.session
+        if not session or not hmac.compare_digest(session["id"].encode(), session_id.encode()):
+            raise Gone("This task has already ended.")
+        session["stopping"] = True
+        with session["lock"]:  # a call in progress finishes first
+            with self._session_lock:
+                if self.session is not session:
+                    raise Gone("This task has already ended.")
+                self.session = None
+            activity = self.current["activity"] if self.current else []
+            self.current = None
+            try:
+                if self.store.bot(session["bot_id"]):
+                    self.store.add_message(
+                        session["bot_id"], "assistant", clean(reply) or "Done.",
+                        activity=activity, failed=failed, handoff=handoff, agent=True,
+                    )
+            finally:
+                self.gate.release()
 
     # --- one task ---
     def _log(self, step: int, kind: str, title: str, detail: str) -> None:

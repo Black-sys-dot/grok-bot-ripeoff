@@ -32,7 +32,11 @@ DATA_DIR = Path(os.environ.get("GROK_AGENT_DATA", str(HOME / ".grok-agent")))
 PROFILE_DIR = DATA_DIR / "browser-profile"
 SCREENSHOTS_DIR = DATA_DIR / "screenshots"
 
+# The user's own AI agent may run on Claude; keep the server from ever reaching it, even by accident.
+BLOCKED_SITES = ("anthropic.com", "claude.ai", "claude.com")
+
 BROWSER_ARGS = [
+    "--host-resolver-rules=" + ", ".join(f"MAP {s} ~NOTFOUND, MAP *.{s} ~NOTFOUND" for s in BLOCKED_SITES),
     "--disable-dev-shm-usage",
     "--disable-gpu",
     "--no-sandbox",

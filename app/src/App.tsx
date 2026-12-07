@@ -527,7 +527,10 @@ export default function App() {
                   )}
                   <div className={`bubble ${message.role} ${message.failed ? "failed" : ""}`}>
                     <div className="bubble-text">{message.text}</div>
-                    <div className="bubble-time">{clock(message.at)}</div>
+                    <div className="bubble-time">
+                      {message.agent ? "Your agent · " : message.scheduled ? "Scheduled · " : ""}
+                      {clock(message.at)}
+                    </div>
                     {message.handoff && (
                       <div className="handoff-card">
                         <div className="handoff-label">Computer is ready</div>

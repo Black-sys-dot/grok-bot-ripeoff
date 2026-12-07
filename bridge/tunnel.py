@@ -31,13 +31,15 @@ SERVER = httpx.Client(
 
 
 class Tunnel:
-    def __init__(self, host: str) -> None:
+    def __init__(self, host: str, only: tuple[str, ...] = ("server", "desktop"), label: str = "tunnel") -> None:
         self.host = host
         self.error = ""
-        self._forwards = {
+        self.label = label
+        forwards = {
             "server": (SERVER_SOCKET, "grok-server", 8770),
             "desktop": (DESKTOP_SOCKET, "grok-computer", 5900),
         }
+        self._forwards = {name: forwards[name] for name in only}
         self._procs: dict[str, subprocess.Popen[bytes]] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -66,8 +68,8 @@ class Tunnel:
                     proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     proc.kill()
-        SERVER_SOCKET.unlink(missing_ok=True)
-        DESKTOP_SOCKET.unlink(missing_ok=True)
+        for path, _, _ in self._forwards.values():
+            path.unlink(missing_ok=True)
 
     def is_up(self, name: str) -> bool:
         proc = self._procs.get(name)
@@ -97,7 +99,7 @@ class Tunnel:
     def _open(self, name: str) -> None:
         # Truncate: only the latest attempt matters, and retries run for hours
         # when the machine is off.
-        with open(self.log_dir / f"tunnel-{name}.log", "w", encoding="utf-8") as log:
+        with open(self.log_dir / f"{self.label}-{name}.log", "w", encoding="utf-8") as log:
             self._procs[name] = subprocess.Popen(
                 self._command(name),
                 cwd=ROOT,
@@ -128,7 +130,7 @@ class Tunnel:
                 if proc is None or proc.poll() is None:
                     continue
                 try:
-                    lines = (self.log_dir / f"tunnel-{name}.log").read_text(encoding="utf-8").splitlines()
+                    lines = (self.log_dir / f"{self.label}-{name}.log").read_text(encoding="utf-8").splitlines()
                 except OSError:
                     lines = []
                 self.error = lines[-1] if lines else f"{name} tunnel exited (code {proc.returncode})"
