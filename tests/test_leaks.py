@@ -16,7 +16,8 @@ TOKENS = re.compile(
 class Leaks(unittest.TestCase):
     def test_no_credentials_in_the_repo(self):
         files = subprocess.check_output(
-            ["git", "ls-files", "-co", "--exclude-standard", "-z"], cwd=ROOT, text=True
+            # safe.directory: the folder may belong to another user of this computer.
+            ["git", "-c", f"safe.directory={ROOT}", "ls-files", "-co", "--exclude-standard", "-z"], cwd=ROOT, text=True
         ).split("\0")
         found = [f for f in files if f and (ROOT / f).is_file() and TOKENS.search((ROOT / f).read_bytes())]
         self.assertEqual(found, [])

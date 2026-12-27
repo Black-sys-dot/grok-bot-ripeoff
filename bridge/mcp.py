@@ -159,8 +159,19 @@ class MCPServerSession:
             except Exception:
                 try:
                     self.proc.kill()
+                    self.proc.wait(timeout=1.5)
                 except Exception:
                     pass
+            # The reader ends once the process is gone; closing the pipe under it would block.
+            if self._reader_thread and self._reader_thread is not threading.current_thread():
+                self._reader_thread.join(timeout=1.5)
+            if not (self._reader_thread and self._reader_thread.is_alive()):
+                for pipe in (self.proc.stdin, self.proc.stdout):
+                    try:
+                        if pipe:
+                            pipe.close()
+                    except OSError:
+                        pass
             self.proc = None
 
     def _read_stdout(self) -> None:
