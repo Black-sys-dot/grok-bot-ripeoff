@@ -86,18 +86,20 @@ You can also make one yourself with **+**.
 | To do this | Do that |
 |---|---|
 | Give a bot work | Send it a message. You can close the app while it works. |
-| See what it did | Open **Activity**. |
+| See what it did | Open **Activity**, and click a step for its details. |
 | Use the bots' screen | Click **Take control**, for example to log in to a site. Bots also ask you to when they hit a login or CAPTCHA. |
 | Allow a root command | Read it, then click **Approve** or **Deny**. Only the exact command you saw runs. |
 | Stop a bot | Click the stop button. It stops after the current step. |
 
-All bots share one computer and take turns.
+All bots share one computer and take turns. **Needs you** next to a bot means it is waiting for you, and a blue dot means a new reply.
+
+**Ctrl+K** searches your bots and messages. **Ctrl+N** makes a new bot.
 
 ### Schedules
 
 <img src="docs/assets/schedules.png" alt="The Schedules tab" width="340" align="right">
 
-Open **Schedules** to run a task every day or every few minutes (15 or more).
+Open **Schedules** to run a task every day or every few hours or minutes (15 or more).
 
 You can also ask the bot to do it: "Do this every day at 8." A schedule made by a bot stays off until you turn it on.
 
@@ -107,7 +109,7 @@ You can also ask the bot to do it: "Do this every day at 8." A schedule made by 
 
 These let bots use things on your own computer, such as your notes, files or clipboard. They are off until you allow them in **Settings**, and work only while the app is open. Scheduled tasks can't use them.
 
-Add MCP servers under **Tools**. To write a plugin, put a Python file in `~/.local/share/grok-ripeoff/user-data/plugins/`:
+Add MCP servers with the wrench button at the bottom left. To write a plugin, put a Python file in `~/.local/share/grok-ripeoff/user-data/plugins/`:
 
 ```python
 PLUGIN_META = {"name": "Dice", "description": "Rolls dice."}

@@ -113,6 +113,7 @@ export const decideRoot = ({ id, command }: RootApproval, allow: boolean) =>
 export type LocalSettings = {
   computer: string;
   laptop_tools: boolean;
+  tunnel: { server: boolean; desktop: boolean; error: string };
   install: { state: "idle" | "running" | "done" | "failed"; log: string[] };
 };
 
@@ -121,45 +122,12 @@ export const saveSettings = (body: { computer?: string; laptop_tools?: boolean }
   call<LocalSettings>("PUT", "/api/settings", body);
 export const installServer = () => call<LocalSettings["install"]>("POST", "/api/computer/install");
 
-export async function fetchPlugins(): Promise<PluginInfo[]> {
-  const r = await fetch("/api/plugins");
-  if (!r.ok) return [];
-  return r.json();
-}
+export const fetchPlugins = () => call<PluginInfo[]>("GET", "/api/plugins");
+export const reloadPlugins = () => call<PluginInfo[]>("POST", "/api/plugins/reload");
 
-export async function reloadPlugins(): Promise<PluginInfo[]> {
-  const r = await fetch("/api/plugins/reload", { method: "POST" });
-  if (!r.ok) return [];
-  return r.json();
-}
-
-export async function fetchMCPServers(): Promise<MCPServerInfo[]> {
-  const r = await fetch("/api/mcp");
-  if (!r.ok) return [];
-  return r.json();
-}
-
-export async function refreshMCPServers(): Promise<MCPServerInfo[]> {
-  const r = await fetch("/api/mcp/refresh", { method: "POST" });
-  if (!r.ok) return [];
-  return r.json();
-}
-
-export async function addMCPServer(
-  name: string,
-  config: Record<string, unknown>,
-): Promise<MCPServerInfo[]> {
-  const r = await fetch("/api/mcp/server", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name, config }),
-  });
-  if (!r.ok) throw new Error(await errorText(r));
-  return r.json();
-}
-
-export async function deleteMCPServer(name: string): Promise<MCPServerInfo[]> {
-  const r = await fetch(`/api/mcp/server/${encodeURIComponent(name)}`, { method: "DELETE" });
-  if (!r.ok) throw new Error(await errorText(r));
-  return r.json();
-}
+export const fetchMCPServers = () => call<MCPServerInfo[]>("GET", "/api/mcp");
+export const refreshMCPServers = () => call<MCPServerInfo[]>("POST", "/api/mcp/refresh");
+export const addMCPServer = (name: string, config: Record<string, unknown>) =>
+  call<MCPServerInfo[]>("POST", "/api/mcp/server", { name, config });
+export const deleteMCPServer = (name: string) =>
+  call<MCPServerInfo[]>("DELETE", `/api/mcp/server/${encodeURIComponent(name)}`);

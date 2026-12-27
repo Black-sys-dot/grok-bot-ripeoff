@@ -1,44 +1,56 @@
 import { useEffect, useRef, useState } from "react";
 
-export function LiveDesktop({ active }: { active: boolean }) {
+/** The bots' screen, live. Mount it to connect, unmount it to let go. */
+export function LiveDesktop() {
   const host = useRef<HTMLDivElement>(null);
-  const [status, setStatus] = useState("Connecting to the computer…");
+  const [attempt, setAttempt] = useState(0);
+  const [status, setStatus] = useState<{ text: string; ended: boolean } | null>(null);
 
   useEffect(() => {
-    if (!active || !host.current) return;
     const target = host.current;
+    if (!target) return;
     let client: { disconnect: () => void } | null = null;
     let cancelled = false;
+    const show = (text: string, ended: boolean) => {
+      if (!cancelled) setStatus(text ? { text, ended } : null);
+    };
 
+    show("Connecting to the computer…", false);
     (async () => {
-      const mod = await import("@novnc/novnc");
+      const { default: RFB } = await import("@novnc/novnc");
       if (cancelled) return;
-      const rfb = new mod.default(target, `ws://${location.host}/api/desktop/ws`);
+      const rfb = new RFB(target, `ws://${location.host}/api/desktop/ws`);
       rfb.scaleViewport = true;
       rfb.resizeSession = false;
-      rfb.background = "#3a4a6b";
+      rfb.background = "transparent";
       rfb.addEventListener("connect", () => {
-        setStatus("");
+        show("", false);
         rfb.focus();
       });
-      rfb.addEventListener("disconnect", (event: Event) => {
-        const detail = (event as CustomEvent<{ clean?: boolean }>).detail;
-        setStatus(detail?.clean ? "Desktop closed." : "Desktop disconnected.");
-      });
+      rfb.addEventListener("disconnect", () => show("The computer disconnected.", true));
       client = rfb;
-    })().catch(() => setStatus("Could not open the computer."));
+    })().catch(() => show("Could not open the computer.", true));
 
     return () => {
       cancelled = true;
       client?.disconnect();
       target.replaceChildren();
     };
-  }, [active]);
+  }, [attempt]);
 
   return (
     <div className="vnc-wrap">
-      {status && <div className="screen-placeholder vnc-status">{status}</div>}
       <div className="vnc-host" ref={host} />
+      {status && (
+        <div className="vnc-status" role="status">
+          {status.text}
+          {status.ended && (
+            <button type="button" className="btn primary" onClick={() => setAttempt((n) => n + 1)}>
+              Reconnect
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

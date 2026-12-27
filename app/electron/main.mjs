@@ -1,6 +1,7 @@
-import { app, BrowserWindow, nativeTheme, shell } from "electron";
+import { app, BrowserWindow, Menu, nativeTheme, screen, shell } from "electron";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 
@@ -57,15 +58,69 @@ function openExternal(url) {
 let mainWindow = null;
 let retryCount = 0;
 
+const WINDOW_FILE = path.join(USER_DATA_DIR, "electron", "window.json");
+
+/** Where the window was last time, unless that screen is gone. */
+function lastWindow() {
+  const fallback = { width: 1440, height: 920 };
+  try {
+    const { x, y, width, height, maximized } = JSON.parse(fs.readFileSync(WINDOW_FILE, "utf8"));
+    if (![x, y, width, height].every(Number.isFinite)) return fallback;
+    const visible = screen.getAllDisplays().some(
+      ({ workArea: a }) => x < a.x + a.width - 80 && x + width > a.x + 80 && y >= a.y - 10 && y < a.y + a.height - 80,
+    );
+    return visible ? { x, y, width, height, maximized } : { width, height, maximized };
+  } catch {
+    return fallback; // the first start
+  }
+}
+
+function rememberWindow(win) {
+  try {
+    fs.writeFileSync(WINDOW_FILE, JSON.stringify({ ...win.getNormalBounds(), maximized: win.isMaximized() }));
+  } catch {
+    /* only a convenience */
+  }
+}
+
+/** The bridge starts next to this window and needs a moment. */
+async function bridgeReady() {
+  for (let i = 0; i < 100; i++) {
+    try {
+      if ((await fetch(new URL("/api/health", START_URL))).ok) return;
+    } catch {
+      /* not listening yet */
+    }
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+}
+
+/** Electron has no right-click menu of its own. */
+function editMenu(win, params) {
+  const { editFlags: can, isEditable, selectionText, linkURL, misspelledWord, dictionarySuggestions } = params;
+  const items = [];
+  if (misspelledWord) {
+    for (const word of dictionarySuggestions.slice(0, 4)) {
+      items.push({ label: word, click: () => win.webContents.replaceMisspelling(word) });
+    }
+    if (items.length) items.push({ type: "separator" });
+  }
+  if (/^https?:/.test(linkURL)) items.push({ label: "Open link", click: () => openExternal(linkURL) });
+  if (isEditable) items.push({ role: "cut", enabled: can.canCut });
+  if (isEditable || selectionText.trim()) items.push({ role: "copy", enabled: can.canCopy });
+  if (isEditable) items.push({ role: "paste", enabled: can.canPaste }, { role: "selectAll" });
+  if (items.length) Menu.buildFromTemplate(items).popup({ window: win });
+}
+
 function createWindow() {
+  const { maximized, ...bounds } = lastWindow();
   mainWindow = new BrowserWindow({
-    width: 1440,
-    height: 920,
+    ...bounds,
     minWidth: 960,
     minHeight: 640,
     title: "Grok Ripeoff",
     icon: ICON_PNG || ICON_SVG,
-    backgroundColor: nativeTheme.shouldUseDarkColors ? "#0b1220" : "#d9eeff",
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#0d1526" : "#e4f2ff",
     autoHideMenuBar: true,
     show: false,
     webPreferences: {
@@ -79,12 +134,18 @@ function createWindow() {
 
   mainWindow.once("ready-to-show", () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
+      if (maximized) mainWindow.maximize();
       mainWindow.show();
     }
   });
+  const win = mainWindow;
+  win.on("close", () => rememberWindow(win));
+  win.webContents.on("context-menu", (_event, params) => editMenu(win, params));
 
-  // The app needs no camera, microphone, location or notifications.
-  mainWindow.webContents.session.setPermissionRequestHandler((_wc, _permission, done) => done(false));
+  // The app needs no camera, microphone, location or notifications; only its copy buttons.
+  mainWindow.webContents.session.setPermissionRequestHandler((_wc, permission, done) =>
+    done(permission === "clipboard-sanitized-write"),
+  );
 
   // Safe external link handling: allow only http/https schemes
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -134,9 +195,7 @@ function createWindow() {
 
   // The UI is served by the local bridge. Drop the HTTP cache first so a
   // rebuilt app never shows a stale bundle from a previous version.
-  mainWindow.webContents.session
-    .clearCache()
-    .catch(() => {})
+  Promise.all([bridgeReady(), mainWindow.webContents.session.clearCache().catch(() => {})])
     .then(() => mainWindow?.loadURL(START_URL))
     .catch((err) => {
       console.error(`Could not reach the bridge at ${START_URL}: ${err.message}`);
