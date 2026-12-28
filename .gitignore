@@ -54,3 +54,6 @@ dev-data/
 
 # Built downloads
 release/
+
+# AI tool files
+.commandcode/
